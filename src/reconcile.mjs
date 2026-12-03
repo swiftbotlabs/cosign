@@ -18,17 +18,18 @@ export function compare({ expected, minimum, actual, tolerance = 0.01 }) {
  * records, so the parent transaction's token_transfers list is empty: reading that gave a false 0 on 12-03 (the swap had paid 53.29 SAUCE).
  * Polls up to ~90 s because the mirror node indexes contract results a little after consensus.
  */
+const iso = (ts) => (ts ? new Date(Number(String(ts).split('.')[0]) * 1000).toISOString() : null);
 export async function receivedInTx({ scheduledTxId, token }) {
   const [acct, ts] = scheduledTxId.replace(/\?scheduled.*/, '').split('@');
   const id = `${acct}-${ts.replace('.', '-')}`;
   for (let i = 0; i < 30; i++) {
     const r = await getJson(`${MIRROR}/api/v1/contracts/results/${id}`, undefined, 2).catch(() => null);
     if (r && r.result) {
-      if (r.result !== 'SUCCESS') return { result: r.result, received: 0, raw: 0n, consensus: r.timestamp, gas_used: r.gas_used };
+      if (r.result !== 'SUCCESS') return { result: r.result, received: 0, raw: 0n, consensus: r.timestamp, executed_at: iso(r.timestamp), gas_used: r.gas_used };
       if (r.call_result && r.call_result !== '0x') {
         const [results] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], r.call_result);
         const raw = AbiCoder.defaultAbiCoder().decode(['uint256'], results[0])[0];
-        return { result: 'SUCCESS', received: Number(raw) / 10 ** DEC[token], raw, consensus: r.timestamp, gas_used: r.gas_used };
+        return { result: 'SUCCESS', received: Number(raw) / 10 ** DEC[token], raw, consensus: r.timestamp, executed_at: iso(r.timestamp), gas_used: r.gas_used };
       }
     }
     await new Promise((s) => setTimeout(s, 3000));

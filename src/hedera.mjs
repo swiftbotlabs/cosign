@@ -154,12 +154,13 @@ export async function withdraw({ client, agentKey, scheduleId }) {
 
 /** One HCS trail message. Max 1024 bytes per message on Hedera without chunking: keep records compact. */
 export async function trail({ client, agentKey, topicId, type, body }) {
-  const msg = JSON.stringify({ v: 1, app: 'cosign', type, at: new Date().toISOString(), ...body });
+  const at = new Date().toISOString();
+  const msg = JSON.stringify({ v: 1, app: 'cosign', type, at, ...body });
   if (Buffer.byteLength(msg) > 1024) throw new Error(`trail message ${type} is ${Buffer.byteLength(msg)} bytes > 1024`);
   const tx = new TopicMessageSubmitTransaction().setTopicId(topicId).setMessage(msg).freezeWith(client);
   await tx.sign(agentKey);
   const { receipt, txId } = await submit(tx, client, `trail ${type}`);
-  return { seq: Number(receipt.topicSequenceNumber), tx: txId, type };
+  return { seq: Number(receipt.topicSequenceNumber), tx: txId, type, at };
 }
 
 /**

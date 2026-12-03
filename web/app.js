@@ -280,7 +280,7 @@
     kvRow(dl, 'Minimum received', `${fmt(d.minOut, { digits: 6 })} ${to}`, { cls: 'kv-strong' });
     if (d.rate) kvRow(dl, 'Pool rate', `${fmt(d.rate, { digits: 4 })} SAUCE per HBAR`);
 
-    $('after-h').textContent = d.exec ? 'After (actual)' : 'After';
+    $('after-h').textContent = 'After swap, before fees';
     const tb = $('tt-body');
     clear(tb);
     const row = (label, a, b, cls) => {
