@@ -13,7 +13,8 @@ import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction } from 
 import { snapshot, quote, MIRROR, getJson } from './market.mjs';
 import { propose } from './brain.mjs';
 import { checkProposal, policyHash } from './policy.mjs';
-import { LIVE, loadKeys, makeClient, submit, buildScheduledBuy, scheduleBuy, cosign, withdraw, trail } from './hedera.mjs';
+import { LIVE, loadKeys, makeClient, submit, buildScheduledBuy, scheduleBuy, cosign, withdraw, trail, estimateBuyGas } from './hedera.mjs';
+import { TransferTransaction } from '@hiero-ledger/sdk';
 import { compare, receivedInTx } from './reconcile.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -54,6 +55,12 @@ async function setup(client) {
       throw new Error(`${reuse} is not the agent+owner 2-of-2 treasury`);
     const topic = await submit(new TopicCreateTransaction().setSubmitKey(keys.agent.publicKey).setTopicMemo('Cosign trail'), client, 'topic create');
     Object.assign(s, { treasury: reuse, topic: topic.receipt.topicId.toString(), created_at: new Date().toISOString() });
+    const fund = Number((process.argv.find((x) => x.startsWith('--fund=')) || '').split('=')[1] || 0);
+    if (fund > 0 && fund <= 10) {
+      const op = client.operatorAccountId.toString();
+      const t = await submit(new TransferTransaction().addHbarTransfer(op, new Hbar(-fund)).addHbarTransfer(reuse, new Hbar(fund)), client, 'fund treasury');
+      log('funded treasury with', fund, 'HBAR', t.txId);
+    }
     writeState(s);
     const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'policy', body: { treasury: s.treasury, threshold: '2of2', policy_hash, policy: policy.name, rules: policy.rules.map((r) => r.id) } });
     log('treasury (reused)', s.treasury, hashscan('account', s.treasury)); log('topic', s.topic, hashscan('topic', s.topic), 'policy seq', m.seq);
@@ -94,7 +101,10 @@ async function doPropose(client) {
   }
   rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: guard.ok ? 'proposal' : 'refused', body: summary }));
   if (guard.ok && proposal.action === 'swap') {
-    const sch = await scheduleBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal, liveQuoteRaw: q.out_raw, memo: `Cosign ${rec.id}: ${proposal.amount} HBAR -> SAUCE` });
+    const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+    const g = await estimateBuyGas({ fromEvm: keys.agentEvm, proposal, minOutRaw });
+    log('gas', g.gas, 'estimate', g.estimate);
+    const sch = await scheduleBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal, liveQuoteRaw: q.out_raw, gas: g.gas, memo: `Cosign ${rec.id}: ${proposal.amount} HBAR -> SAUCE` });
     rec.schedule = { id: sch.scheduleId, scheduled_tx: sch.scheduledTxId, tx: sch.tx, min_out_raw: sch.minOutRaw, hashscan: hashscan('schedule', sch.scheduleId) };
     rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'scheduled', body: { id: rec.id, schedule: sch.scheduleId, signed_by: 'agent (1 of 2)' } }));
     log('scheduled', sch.scheduleId, rec.schedule.hashscan, '-> waiting for the owner');

@@ -12,7 +12,7 @@ import {
   TopicMessageSubmitTransaction, Status,
 } from '@hiero-ledger/sdk';
 import { Interface } from 'ethers';
-import { IDS, longZero, pathFor, DEC } from './market.mjs';
+import { IDS, longZero, pathFor, DEC, ethCall } from './market.mjs';
 
 export const LIVE = process.env.COSIGN_LIVE === '1';
 
@@ -119,4 +119,19 @@ export async function trail({ client, agentKey, topicId, type, body }) {
   await tx.sign(agentKey);
   const { receipt, txId } = await submit(tx, client, `trail ${type}`);
   return { seq: Number(receipt.topicSequenceNumber), tx: txId, type };
+}
+
+/**
+ * Gas for the scheduled swap, from a read-only simulation (mirror contracts/call, estimate) sent from an account that holds HBAR.
+ * Hedera charges at least 80% of the gas limit, so a tight limit matters: the spike's 1.4M limit cost the treasury ~2.4 HBAR.
+ * Falls back to 1.2M if the estimate is unavailable.
+ */
+export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
+  const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC.HBAR));
+  const data = buyCalldata({ to: proposal.to, amountInRaw, minOutRaw, recipient: fromEvm, deadlineSec: Math.floor(Date.now() / 1000) + 3600 });
+  try {
+    const r = await ethCall({ from: fromEvm, to: longZero(IDS.router), data, value: Number(amountInRaw), gas: 1_500_000, estimate: true });
+    const est = Number(BigInt(r.result));
+    return { gas: Math.min(1_500_000, Math.max(400_000, Math.ceil(est * 1.15))), estimate: est };
+  } catch { return { gas: 1_200_000, estimate: null }; }
 }
