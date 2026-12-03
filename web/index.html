@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e1113">
+  <meta name="referrer" content="no-referrer">
+  <title>Cosign: treasury proposal</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/geist-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/geist-sans-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg width="0" height="0" class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-check" viewBox="0 0 20 20"><path d="M5 10.5l3.2 3.2L15 6.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-cross" viewBox="0 0 20 20"><path d="M6 6l8 8M14 6l-8 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-key" viewBox="0 0 20 20"><circle cx="7" cy="10" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.2 10H17M14.5 10v2.6M16.8 10v1.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9" height="9" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 4.5H5.6A1.1 1.1 0 0 0 4.5 5.6V13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-out" viewBox="0 0 20 20"><path d="M8 5H5.5A1 1 0 0 0 4.5 6v8.5a1 1 0 0 0 1 1H14a1 1 0 0 0 1-1V12M11 4.5h4.5V9M15.2 4.8L9 11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4.5" y="9" width="11" height="7.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7 9V7a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+  </svg>
+
+  <header class="bar">
+    <div class="brand"><svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="15" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg><span>Cosign</span></div>
+    <label class="picker" id="picker-wrap" hidden>
+      <span class="sr">Proposal</span>
+      <select id="picker"></select>
+    </label>
+  </header>
+
+  <main id="main" class="page" aria-busy="true">
+    <p class="loading" id="loading">Loading the proposal…</p>
+    <div id="fatal" class="fatal" role="alert" hidden></div>
+
+    <article id="view" hidden>
+      <section class="head" aria-labelledby="headline">
+        <div class="head-row">
+          <span class="chip" id="chip"></span>
+          <span class="meta mono" id="pid"></span>
+        </div>
+        <h1 id="headline"></h1>
+        <p class="sub" id="sub"></p>
+        <p class="verdict" id="verdict" hidden></p>
+      </section>
+
+      <section aria-labelledby="h-why">
+        <h2 id="h-why">Why</h2>
+        <ol class="reasons" id="reasons"></ol>
+        <p class="note" id="model-line"></p>
+      </section>
+
+      <section aria-labelledby="h-policy">
+        <div class="h-row">
+          <h2 id="h-policy">Check against policy</h2>
+          <span class="tally" id="tally"></span>
+        </div>
+        <ul class="extra-fails" id="extra-fails" hidden></ul>
+        <ul class="rules" id="rules"></ul>
+        <div class="hash">
+          <span class="hash-label">Policy hash</span>
+          <code class="mono" id="hash" title=""></code>
+          <span class="hash-match" id="hash-match"></span>
+          <button type="button" class="icon-btn" id="copy-hash" aria-label="Copy the full policy hash"><svg aria-hidden="true"><use href="#i-copy"/></svg><span id="copy-label">Copy</span></button>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-num" id="numbers">
+        <h2 id="h-num">Numbers</h2>
+        <dl class="kv" id="kv"></dl>
+        <div class="treasury">
+          <h3>Treasury</h3>
+          <table class="tt">
+            <thead><tr><th scope="col"></th><th scope="col">Now</th><th scope="col" aria-label="becomes"></th><th scope="col" id="after-h">After</th></tr></thead>
+            <tbody id="tt-body"></tbody>
+          </table>
+          <div class="band" id="band" role="img"></div>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-recon" id="recon" hidden>
+        <h2 id="h-recon">Reconciliation</h2>
+        <dl class="kv" id="recon-kv"></dl>
+        <p class="links" id="recon-links"></p>
+      </section>
+
+      <section aria-labelledby="h-trail">
+        <div class="h-row">
+          <h2 id="h-trail">Trail</h2>
+          <span class="tally" id="topic"></span>
+        </div>
+        <ol class="trail" id="trail"></ol>
+      </section>
+
+      <section class="decide" id="decide" aria-label="Your decision">
+        <p class="refused-line" id="refused-line" hidden>The guard refused this; nothing was scheduled.</p>
+        <p class="owner-only" id="owner-only" hidden><svg aria-hidden="true"><use href="#i-lock"/></svg>Owner only. Approve and Reject are on the owner's copy of this page.</p>
+        <div class="actions" id="actions" hidden>
+          <button type="button" class="btn btn-reject" id="btn-reject">Reject</button>
+          <button type="button" class="btn btn-approve" id="btn-approve"><svg aria-hidden="true"><use href="#i-key"/></svg>Approve and co-sign</button>
+        </div>
+        <p class="result" id="result" role="status" aria-live="polite" hidden></p>
+      </section>
+    </article>
+  </main>
+
+  <footer class="foot">
+    <p><svg aria-hidden="true"><use href="#i-lock"/></svg>The agent's key alone cannot move this treasury. Hedera requires both keys.</p>
+  </footer>
+
+  <dialog id="confirm" aria-labelledby="c-title">
+    <form method="dialog" class="sheet">
+      <h2 id="c-title">Co-sign this swap?</h2>
+      <p class="sheet-lead">Your key signs this scheduled transaction. When it is signed, the network runs it at once.</p>
+      <dl class="kv sign" id="c-kv"></dl>
+      <div class="actions">
+        <button type="submit" value="back" class="btn btn-reject" id="c-back">Back</button>
+        <button type="submit" value="sign" class="btn btn-approve" id="c-sign"><svg aria-hidden="true"><use href="#i-key"/></svg>Co-sign now</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="confirm-reject" aria-labelledby="r-title">
+    <form method="dialog" class="sheet">
+      <h2 id="r-title">Reject this proposal?</h2>
+      <p class="sheet-lead">The scheduled swap is deleted and the agent records your rejection on the trail. No funds move.</p>
+      <div class="actions">
+        <button type="submit" value="back" class="btn btn-reject">Back</button>
+        <button type="submit" value="reject" class="btn btn-danger" id="r-go">Reject</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
