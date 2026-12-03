@@ -5,10 +5,13 @@
   "description": "A DeFi treasury agent on Hedera that can propose but never move funds alone: every move needs the owner's second key.",
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "spike": "node spike/spike.mjs",
-    "spike:dry": "node spike/spike.mjs --dry-run"
+    "spike:dry": "node spike/spike.mjs --dry-run",
+    "test": "node --test test/policy.test.mjs"
   },
   "dependencies": {
     "@hiero-ledger/sdk": "2.91.0",
