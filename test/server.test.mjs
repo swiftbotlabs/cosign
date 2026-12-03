@@ -25,13 +25,13 @@ async function freePort(from = 8890) {
 }
 
 async function start(env = {}) {
-  const port = await freePort();
+  const port = await freePort(8900 + Math.floor(Math.random() * 400)); // test files run in parallel: spread the ports
   const child = spawn(process.execPath, [SERVER], {
     env: { PATH: process.env.PATH, PORT: String(port), FIXTURES: '1', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 5000);
+    const t = setTimeout(() => reject(new Error('server did not start')), 20000);
     child.stdout.on('data', (d) => { if (String(d).includes('cosign page on')) { clearTimeout(t); resolve(); } });
     child.once('exit', (c) => { clearTimeout(t); reject(new Error('server exited ' + c)); });
   });

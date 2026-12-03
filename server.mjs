@@ -1,6 +1,6 @@
 // Cosign owner page server. Plain node:http, no dependencies.
 // Serves web/ and a small JSON API over proposal records. It never signs or sends anything in this build:
-// approve/reject answer 409 unless COSIGN_LIVE=1, and even then cosign() below is an unwired stub.
+// approve/reject answer 409 unless COSIGN_LIVE=1; then they run src/agent.mjs approve/reject (owner key loaded there, never here).
 //
 //   PORT=8891 node server.mjs            (default port 8891; 8787 is refused)
 //   FIXTURES=1 node server.mjs           (always serve web/fixtures/*.json)
@@ -9,6 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(ROOT, 'web');
@@ -47,13 +48,23 @@ const SECURITY_HEADERS = {
 // It must: load the owner key at runtime (never from the request), build ScheduleSignTransaction for
 // record.schedule.id, sign with the owner key, execute, and return { tx, status }. Until then it refuses.
 // ---------------------------------------------------------------------------------------------------------------
-async function cosign(record) { // eslint-disable-line no-unused-vars
-  throw Object.assign(new Error('co-sign is not wired in this build'), { http: 501 });
+// Live signing runs the agent CLI in a child process (same code path as the terminal), one at a time.
+// The owner key is loaded inside that process from the secrets file; it never passes through this server or the page.
+let busy = false;
+function runAgent(cmd, id) {
+  if (busy) return Promise.reject(Object.assign(new Error('another signing is in progress'), { http: 409 }));
+  busy = true;
+  return new Promise((resolve, reject_) => {
+    execFile(process.execPath, [path.join(ROOT, 'src/agent.mjs'), cmd, id], { cwd: ROOT, env: { ...process.env, COSIGN_LIVE: '1' }, timeout: 180000, maxBuffer: 1 << 20 },
+      (err, stdout, stderr) => {
+        busy = false;
+        if (err) return reject_(Object.assign(new Error(String(stderr || err.message).split('\n').filter(Boolean).pop()?.slice(0, 200) || 'agent failed'), { http: 502 }));
+        resolve({ ok: true, log: stdout.split('\n').filter(Boolean).slice(-4) });
+      });
+  });
 }
-// Reject later maps to ScheduleDelete with the owner key; same rule: not wired here.
-async function reject(record) { // eslint-disable-line no-unused-vars
-  throw Object.assign(new Error('reject is not wired in this build'), { http: 501 });
-}
+async function cosign(record) { return runAgent('approve', record.id); }
+async function reject(record) { return runAgent('reject', record.id); }
 
 // ---------- records ----------
 function readRecordsFrom(dir) {
