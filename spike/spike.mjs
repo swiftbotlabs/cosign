@@ -8,6 +8,8 @@
 // --dry-run: builds, freezes and signs every transaction offline and simulates the quote and the swap through the
 // mirror node (read-only). It never submits anything; a send guard throws if it tries (checked by a planted send).
 // Keys are read in-process from ~/agent/secrets/hedera_testnet.env (or env vars) and are never printed.
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first'); // this network's IPv6 route times out
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

@@ -13,7 +13,7 @@ const CTRL = /[\u0000-\u001f\u007f‪-‮⁦-⁩]/;
 
 /**
  * @param proposal  the LLM output (parsed JSON, untrusted)
- * @param ctx { policy, quote: { out, hbar_value_of_in }, treasury_hbar, history: [{ at: ms, hbar_value }], now: ms }
+ * @param ctx { policy, quote: { out, hbar_value_of_in }, treasury_hbar, treasury_sauce, sauce_per_hbar, history: [{ at: ms, hbar_value }], now: ms }
  *   quote.out = live quoted output for proposal.amount; quote.hbar_value_of_in = HBAR value of the input amount.
  */
 export function checkProposal(proposal, ctx) {
@@ -52,6 +52,19 @@ export function checkProposal(proposal, ctx) {
   const last = history.reduce((m, h) => Math.max(m, h.at), 0);
   if (last && now - last < L.cooldown_minutes * 60e3) bad('R5', `last move ${Math.round((now - last) / 60e3)} min ago < ${L.cooldown_minutes}`);
   if (proposal.from === 'HBAR' && num(treasury_hbar) && treasury_hbar - proposal.amount < L.min_reserve_hbar) bad('R6', `treasury would keep ${+(treasury_hbar - proposal.amount).toFixed(8)} HBAR < ${L.min_reserve_hbar}`);
+  // R9 target allocation: only rebalance when outside the band, only toward the target, and land inside the band
+  if (policy.target && num(ctx.treasury_sauce) && num(ctx.sauce_per_hbar) && ctx.sauce_per_hbar > 0 && num(proposal.amount)) {
+    const share = (h, s) => { const sv = s / ctx.sauce_per_hbar; return h + sv > 0 ? sv / (h + sv) : 0; };
+    const now_ = share(treasury_hbar, ctx.treasury_sauce);
+    const [lo, hi] = policy.target.band; const t = policy.target.sauce_share;
+    const h2 = proposal.from === 'HBAR' ? treasury_hbar - proposal.amount : treasury_hbar + proposal.amount / ctx.sauce_per_hbar;
+    const s2 = proposal.from === 'HBAR' ? ctx.treasury_sauce + proposal.amount * ctx.sauce_per_hbar : ctx.treasury_sauce - proposal.amount;
+    const after = share(h2, s2);
+    if (now_ >= lo && now_ <= hi) bad('R9', `SAUCE share ${(now_ * 100).toFixed(1)}% already inside ${lo * 100}-${hi * 100}%`);
+    else if (Math.abs(after - t) >= Math.abs(now_ - t)) bad('R9', `move takes SAUCE share from ${(now_ * 100).toFixed(1)}% to ${(after * 100).toFixed(1)}%, not toward ${t * 100}%`);
+    else if (after < lo || after > hi) bad('R9', `move lands at ${(after * 100).toFixed(1)}% SAUCE, outside ${lo * 100}-${hi * 100}%`);
+    if (proposal.from === 'SAUCE' && s2 < 0) bad('R6', 'sells more SAUCE than the treasury holds');
+  }
   if (!num(proposal.expected_out) || Math.abs(proposal.expected_out - quote.out) / quote.out > L.quote_tolerance) bad('R7', `expected_out ${proposal.expected_out} vs live quote ${quote.out}`);
   return { ok: v.length === 0, violations: v };
 }

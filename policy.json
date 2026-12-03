@@ -1,22 +1,66 @@
 {
   "name": "Cosign treasury policy v1",
   "rules": [
-    { "id": "R1", "text": "Only swap along allowed pairs: HBAR -> SAUCE and SAUCE -> HBAR on SaucerSwap V2 pool fee 0.30%." },
-    { "id": "R2", "text": "One move is at most 2 HBAR (or its SAUCE equivalent at the live quote)." },
-    { "id": "R3", "text": "All moves in a rolling 24 hours add up to at most 5 HBAR." },
-    { "id": "R4", "text": "Slippage tolerance is at most 3%." },
-    { "id": "R5", "text": "At least 30 minutes between two moves." },
-    { "id": "R6", "text": "The treasury keeps at least 1 HBAR after any move." },
-    { "id": "R7", "text": "The expected output the agent states must match the live quote within 0.5%." },
-    { "id": "R8", "text": "Every move is co-signed by the owner (2-of-2 threshold key); the agent alone cannot execute." }
+    {
+      "id": "R1",
+      "text": "Only swap along allowed pairs: HBAR -> SAUCE and SAUCE -> HBAR on SaucerSwap V2 pool fee 0.30%."
+    },
+    {
+      "id": "R2",
+      "text": "One move is at most 2 HBAR (or its SAUCE equivalent at the live quote)."
+    },
+    {
+      "id": "R3",
+      "text": "All moves in a rolling 24 hours add up to at most 5 HBAR."
+    },
+    {
+      "id": "R4",
+      "text": "Slippage tolerance is at most 3%."
+    },
+    {
+      "id": "R5",
+      "text": "At least 30 minutes between two moves."
+    },
+    {
+      "id": "R6",
+      "text": "The treasury keeps at least 1 HBAR after any move."
+    },
+    {
+      "id": "R7",
+      "text": "The expected output the agent states must match the live quote within 0.5%."
+    },
+    {
+      "id": "R8",
+      "text": "Every move is co-signed by the owner (2-of-2 threshold key); the agent alone cannot execute."
+    },
+    {
+      "id": "R9",
+      "text": "Target allocation: 20% of treasury value in SAUCE. Rebalance only when SAUCE is outside 15%-25%, and only back toward 20%."
+    }
   ],
   "limits": {
-    "pairs": [["HBAR", "SAUCE"], ["SAUCE", "HBAR"]],
+    "pairs": [
+      [
+        "HBAR",
+        "SAUCE"
+      ],
+      [
+        "SAUCE",
+        "HBAR"
+      ]
+    ],
     "max_per_move_hbar": 2,
     "max_per_day_hbar": 5,
     "max_slippage": 0.03,
     "cooldown_minutes": 30,
     "min_reserve_hbar": 1,
     "quote_tolerance": 0.005
+  },
+  "target": {
+    "sauce_share": 0.2,
+    "band": [
+      0.15,
+      0.25
+    ]
   }
 }
