@@ -40,3 +40,23 @@ test('scheduled buy: treasury pays, agent is admin, swap pays the treasury, 1% m
 test('only HBAR -> token is wired', async () => {
   await assert.rejects(buildScheduledBuy({ client, agentKey, treasury: '0.0.5005', proposal: { ...proposal, from: 'SAUCE', to: 'HBAR' }, liveQuoteRaw: 1n }), /only HBAR/);
 });
+
+test('scheduled sell: no HBAR value, swap pays the router, unwrapWHBAR pays the treasury the minimum', async () => {
+  const { buildScheduledSell } = await import('../src/hedera.mjs');
+  const { tx, minOutRaw } = await buildScheduledSell({ client, agentKey, treasury: '0.0.5005', proposal: { action: 'swap', from: 'SAUCE', to: 'HBAR', amount: 26, max_slippage: 0.02 }, liveQuoteRaw: 49_900_000n });
+  const body = tx._scheduledTransaction;
+  assert.equal(tx.payerAccountId.toString(), '0.0.5005');
+  assert.equal(body.payableAmount ? body.payableAmount.toTinybars().toString() : '0', '0');
+  const iface = new Interface([
+    'function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256)',
+    'function multicall(bytes[] data) payable returns (bytes[] results)',
+    'function unwrapWHBAR(uint256 amountMinimum, address recipient)',
+  ]);
+  const [calls] = iface.decodeFunctionData('multicall', '0x' + Buffer.from(body.functionParameters).toString('hex'));
+  const [p] = iface.decodeFunctionData('exactInput', calls[0]);
+  assert.equal(p.recipient.toLowerCase(), longZero(IDS.router));
+  assert.equal(p.amountIn, 26_000_000n);
+  const [min, to] = iface.decodeFunctionData('unwrapWHBAR', calls[1]);
+  assert.equal(min, minOutRaw); assert.equal(minOutRaw, 49_900_000n * 980_000n / 1_000_000n);
+  assert.equal(to.toLowerCase(), longZero('0.0.5005'));
+});

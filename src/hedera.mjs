@@ -9,7 +9,7 @@ import path from 'node:path';
 import {
   Client, PrivateKey, AccountId, Hbar, ContractExecuteTransaction, ContractId, ScheduleCreateTransaction,
   ScheduleSignTransaction, ScheduleDeleteTransaction, ScheduleInfoQuery, TransactionReceiptQuery,
-  TopicMessageSubmitTransaction, Status,
+  TopicMessageSubmitTransaction, Status, AccountAllowanceApproveTransaction, TokenId,
 } from '@hiero-ledger/sdk';
 import { Interface } from 'ethers';
 import { IDS, longZero, pathFor, DEC, ethCall } from './market.mjs';
@@ -54,6 +54,7 @@ export async function submit(tx, client, label) {
 const router = new Interface([
   'function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)',
   'function refundETH() payable',
+  'function unwrapWHBAR(uint256 amountMinimum, address recipient) payable',
   'function multicall(bytes[] data) payable returns (bytes[] results)',
 ]);
 
@@ -62,6 +63,46 @@ export function buyCalldata({ to, amountInRaw, minOutRaw, recipient, deadlineSec
   const swap = router.encodeFunctionData('exactInput', [{ path: pathFor('HBAR', to), recipient, deadline: BigInt(deadlineSec), amountIn: amountInRaw, amountOutMinimum: minOutRaw }]);
   return router.encodeFunctionData('multicall', [[swap, router.encodeFunctionData('refundETH', [])]]);
 }
+
+/**
+ * Calldata for token -> HBAR: swap into WHBAR held by the router, then unwrapWHBAR pays native HBAR to the treasury.
+ * (unwrapWHBAR exists on the testnet router: read-only call OK; the Uniswap name unwrapWETH9 reverts, checked 12-03.)
+ */
+export function sellCalldata({ from, amountInRaw, minOutRaw, recipient, deadlineSec }) {
+  const swap = router.encodeFunctionData('exactInput', [{ path: pathFor(from, 'HBAR'), recipient: longZero(IDS.router), deadline: BigInt(deadlineSec), amountIn: amountInRaw, amountOutMinimum: minOutRaw }]);
+  return router.encodeFunctionData('multicall', [[swap, router.encodeFunctionData('unwrapWHBAR', [minOutRaw, recipient])]]);
+}
+
+/** Sells need an HTS allowance from the treasury to the router. Setup-time, signed by BOTH keys (the owner is present), capped. */
+export async function approveRouterAllowance({ client, agentKey, ownerKey, treasury, token = 'SAUCE', amount }) {
+  const raw = Math.round(amount * 10 ** DEC[token]);
+  const tx = new AccountAllowanceApproveTransaction()
+    .approveTokenAllowance(TokenId.fromString(TOKEN_IDS[token]), AccountId.fromString(treasury), AccountId.fromString(IDS.router), raw)
+    .freezeWith(client);
+  await tx.sign(agentKey); await tx.sign(ownerKey);
+  return submit(tx, client, 'router allowance');
+}
+const TOKEN_IDS = { SAUCE: IDS.sauce };
+
+/** Sell (token -> HBAR) scheduled like a buy: treasury pays, agent signs 1 of 2, agent is admin. No HBAR value is sent. */
+export async function buildScheduledSell({ client, agentKey, treasury, proposal, liveQuoteRaw, gas = 450_000, memo }) {
+  if (proposal.to !== 'HBAR' || !TOKEN_IDS[proposal.from]) throw new Error('sell must be SAUCE -> HBAR');
+  const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC[proposal.from]));
+  const minOutRaw = (BigInt(liveQuoteRaw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+  const deadlineSec = Math.floor(Date.now() / 1000) + 24 * 3600;
+  const inner = new ContractExecuteTransaction()
+    .setContractId(ContractId.fromString(IDS.router)).setGas(gas)
+    .setFunctionParameters(Buffer.from(sellCalldata({ from: proposal.from, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec }).slice(2), 'hex'));
+  const tx = new ScheduleCreateTransaction()
+    .setScheduledTransaction(inner).setPayerAccountId(AccountId.fromString(treasury))
+    .setAdminKey(agentKey.publicKey).setScheduleMemo(String(memo || 'Cosign proposal').slice(0, 100))
+    .freezeWith(client);
+  await tx.sign(agentKey);
+  return { tx, amountInRaw, minOutRaw, deadlineSec };
+}
+
+/** Either direction. */
+export function buildScheduledSwap(args) { return args.proposal.from === 'HBAR' ? buildScheduledBuy(args) : buildScheduledSell(args); }
 
 /**
  * Build the scheduled swap. Payer = treasury (2-of-2), so only both keys together can make it run.
@@ -87,7 +128,7 @@ export async function buildScheduledBuy({ client, agentKey, treasury, proposal, 
 }
 
 export async function scheduleBuy(args) {
-  const { tx, minOutRaw } = await buildScheduledBuy(args);
+  const { tx, minOutRaw } = await buildScheduledSwap(args);
   const { receipt, txId } = await submit(tx, args.client, 'schedule create');
   const info = await new ScheduleInfoQuery().setScheduleId(receipt.scheduleId).execute(args.client);
   if (info.executed) throw new Error('schedule executed on the agent key alone: threshold guard broken, stop');
