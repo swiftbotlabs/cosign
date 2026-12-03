@@ -1,0 +1,4 @@
+node_modules/
+.env
+*.log
+spike/run-*.json

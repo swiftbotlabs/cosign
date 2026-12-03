@@ -1,0 +1,17 @@
+{
+  "name": "cosign-treasury",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A DeFi treasury agent on Hedera that can propose but never move funds alone: every move needs the owner's second key.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "spike": "node spike/spike.mjs",
+    "spike:dry": "node spike/spike.mjs --dry-run"
+  },
+  "dependencies": {
+    "@hiero-ledger/sdk": "2.91.0",
+    "ethers": "6.17.0"
+  }
+}
