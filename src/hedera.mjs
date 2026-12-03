@@ -36,10 +36,19 @@ export function makeClient(operatorId, agentKey) {
 
 export async function submit(tx, client, label) {
   if (!LIVE) throw new Error(`send guard: ${label} not submitted (COSIGN_LIVE is not 1)`);
-  const resp = await tx.execute(client);
-  const receipt = await resp.getReceipt(client);
+  let receipt, txId;
+  try {
+    const resp = await tx.execute(client);
+    txId = resp.transactionId.toString();
+    receipt = await resp.getReceipt(client);
+  } catch (e) {
+    // a timed-out attempt that reached a node makes the SDK retry fail with DUPLICATE_TRANSACTION: read its receipt
+    if (!/DUPLICATE_TRANSACTION/.test(String(e?.message)) || !tx.transactionId) throw e;
+    txId = tx.transactionId.toString();
+    receipt = await new TransactionReceiptQuery().setTransactionId(tx.transactionId).execute(client);
+  }
   if (receipt.status !== Status.Success) throw new Error(`${label}: ${receipt.status}`);
-  return { receipt, txId: resp.transactionId.toString() };
+  return { receipt, txId };
 }
 
 const router = new Interface([

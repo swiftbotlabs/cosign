@@ -21,6 +21,7 @@ import {
 import { Interface, solidityPacked, AbiCoder } from 'ethers';
 
 const DRY = process.argv.includes('--dry-run');
+const REUSE = (process.argv.find((a) => a.startsWith('--treasury=')) || '').split('=')[1] || null; // reuse a treasury made by an earlier run
 const MIRROR = 'https://testnet.mirrornode.hedera.com';
 const IDS = {
   router: '0.0.1414040', quoter: '0.0.1390002', whbar: '0.0.15058', sauce: '0.0.1183558', fee: 3000,
@@ -86,10 +87,21 @@ let sends = 0;
 async function send(tx, client, label) {
   if (DRY) throw new Error(`send guard: refused to submit ${label} in --dry-run`);
   sends++;
-  const resp = await tx.execute(client);
-  const receipt = await resp.getReceipt(client);
+  let receipt, txId;
+  try {
+    const resp = await tx.execute(client);
+    txId = resp.transactionId.toString();
+    receipt = await resp.getReceipt(client);
+  } catch (e) {
+    // a timed-out first attempt that DID reach a node makes the SDK's retry fail with DUPLICATE_TRANSACTION:
+    // the transaction exists, so read its receipt instead of failing (12-03 18:31Z: treasury was created this way)
+    if (!/DUPLICATE_TRANSACTION/.test(String(e?.message)) || !tx.transactionId) throw e;
+    txId = tx.transactionId.toString();
+    log(`note: ${label} duplicate on retry; reading the receipt of ${txId}`);
+    receipt = await new TransactionReceiptQuery().setTransactionId(tx.transactionId).execute(client);
+  }
   if (receipt.status !== Status.Success) throw new Error(`${label} status ${receipt.status}`);
-  return { resp, receipt, txId: resp.transactionId.toString() };
+  return { receipt, txId };
 }
 const mirrorTxId = (txId) => { const [acct, ts] = txId.split('@'); return `${acct}-${ts.replace('.', '-')}`; };
 // mirror ids are 0.0.x-sss-nnn; scheduled tx ids carry '?scheduled'
@@ -117,7 +129,7 @@ async function main() {
   const acctA = (await mirrorUntil(`/api/v1/accounts/${env.ADDR_A}`, (b) => b.account)).account;
   const balA = (await mirrorUntil(`/api/v1/accounts/${acctA}`, (b) => b.balance)).balance.balance;
   step('agent account', { account: acctA, hbar: balA / 1e8, agent_pub: agentKey.publicKey.toStringRaw().slice(0, 12) + '…', owner_pub: ownerKey.publicKey.toStringRaw().slice(0, 12) + '…' });
-  if (!DRY && balA < (TREASURY_HBAR + 3) * 1e8) fail('balance check', `account A has ${balA / 1e8} HBAR, need ${TREASURY_HBAR + 3}`);
+  if (!DRY && balA < (REUSE ? 3 : TREASURY_HBAR + 3) * 1e8) fail('balance check', `account A has ${balA / 1e8} HBAR, need ${TREASURY_HBAR + 3}`);
 
   const client = Client.forTestnet().setOperator(AccountId.fromString(acctA), agentKey);
   client.setDefaultMaxTransactionFee(new Hbar(5));
@@ -159,6 +171,13 @@ async function main() {
     if (createTreasury.key?.threshold !== 2 || createTreasury.key?.toArray().length !== 2) fail('treasury build', 'threshold key not 2-of-2');
     treasury = AccountId.fromString('0.0.9999999'); // placeholder for offline building only
     step('1 treasury (built, not sent)', { threshold: '2 of 2', initial_hbar: TREASURY_HBAR, bytes: createTreasury.toBytes().length });
+  } else if (REUSE) {
+    const acct = await mirrorUntil(`/api/v1/accounts/${REUSE}`, (b) => b.account && b.key);
+    const k = acct.key?.key || '';
+    const ok = acct.key?._type === 'ProtobufEncoded' && k.startsWith('2a') && k.includes('0802') && k.includes(agentKey.publicKey.toStringRaw()) && k.includes(ownerKey.publicKey.toStringRaw());
+    if (!ok) fail('1 treasury (reuse)', `${REUSE} key is not the agent+owner KeyList`);
+    treasury = AccountId.fromString(REUSE);
+    step('1 treasury (reused)', { account: REUSE, hbar: acct.balance.balance / 1e8, key: 'KeyList with agent + owner keys', hashscan: `https://hashscan.io/testnet/account/${REUSE}` });
   } else {
     const r = await send(createTreasury, client, 'treasury create').catch((e) => fail('1 treasury', e));
     treasury = r.receipt.accountId;
