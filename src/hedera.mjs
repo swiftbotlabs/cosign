@@ -1,0 +1,113 @@
+// Hedera side: the agent schedules (1 of 2 keys), the owner co-signs (2 of 2), every step goes to the HCS trail.
+// Nothing here submits unless COSIGN_LIVE=1 (send guard); without it every transaction is built, frozen and signed
+// offline so tests can assert its fields. Keys come from the env file in-process and are never printed or logged.
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  Client, PrivateKey, AccountId, Hbar, ContractExecuteTransaction, ContractId, ScheduleCreateTransaction,
+  ScheduleSignTransaction, ScheduleDeleteTransaction, ScheduleInfoQuery, TransactionReceiptQuery,
+  TopicMessageSubmitTransaction, Status,
+} from '@hiero-ledger/sdk';
+import { Interface } from 'ethers';
+import { IDS, longZero, pathFor, DEC } from './market.mjs';
+
+export const LIVE = process.env.COSIGN_LIVE === '1';
+
+export function loadKeys(file = process.env.HEDERA_ENV_FILE || path.join(os.homedir(), 'agent/secrets/hedera_testnet.env')) {
+  const env = {};
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/); if (m) env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+  }
+  return {
+    agent: PrivateKey.fromStringECDSA(env.HEDERA_TESTNET_KEY_A.replace(/^0x/, '')),
+    owner: env.HEDERA_TESTNET_KEY_B ? PrivateKey.fromStringECDSA(env.HEDERA_TESTNET_KEY_B.replace(/^0x/, '')) : null,
+    agentEvm: env.ADDR_A,
+  };
+}
+
+export function makeClient(operatorId, agentKey) {
+  const c = Client.forTestnet().setOperator(AccountId.fromString(operatorId), agentKey);
+  c.setDefaultMaxTransactionFee(new Hbar(5));
+  return c;
+}
+
+export async function submit(tx, client, label) {
+  if (!LIVE) throw new Error(`send guard: ${label} not submitted (COSIGN_LIVE is not 1)`);
+  const resp = await tx.execute(client);
+  const receipt = await resp.getReceipt(client);
+  if (receipt.status !== Status.Success) throw new Error(`${label}: ${receipt.status}`);
+  return { receipt, txId: resp.transactionId.toString() };
+}
+
+const router = new Interface([
+  'function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)',
+  'function refundETH() payable',
+  'function multicall(bytes[] data) payable returns (bytes[] results)',
+]);
+
+/** Calldata for HBAR -> token on SaucerSwap V2 (router wraps the HBAR sent as value). */
+export function buyCalldata({ to, amountInRaw, minOutRaw, recipient, deadlineSec }) {
+  const swap = router.encodeFunctionData('exactInput', [{ path: pathFor('HBAR', to), recipient, deadline: BigInt(deadlineSec), amountIn: amountInRaw, amountOutMinimum: minOutRaw }]);
+  return router.encodeFunctionData('multicall', [[swap, router.encodeFunctionData('refundETH', [])]]);
+}
+
+/**
+ * Build the scheduled swap. Payer = treasury (2-of-2), so only both keys together can make it run.
+ * Admin key = agent: the agent can withdraw its own proposal (ScheduleDelete) but never execute it.
+ * Returns the frozen ScheduleCreateTransaction signed by the agent key.
+ */
+export async function buildScheduledBuy({ client, agentKey, treasury, proposal, liveQuoteRaw, gas = 1_400_000, memo }) {
+  if (proposal.from !== 'HBAR') throw new Error('only HBAR -> token is wired in this build');
+  const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC.HBAR));
+  const minOutRaw = (BigInt(liveQuoteRaw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+  // the swap may wait for the owner for hours: the deadline matches the schedule's 24 h life
+  const deadlineSec = Math.floor(Date.now() / 1000) + 24 * 3600;
+  const inner = new ContractExecuteTransaction()
+    .setContractId(ContractId.fromString(IDS.router)).setGas(gas)
+    .setPayableAmount(Hbar.fromTinybars(amountInRaw.toString()))
+    .setFunctionParameters(Buffer.from(buyCalldata({ to: proposal.to, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec }).slice(2), 'hex'));
+  const tx = new ScheduleCreateTransaction()
+    .setScheduledTransaction(inner).setPayerAccountId(AccountId.fromString(treasury))
+    .setAdminKey(agentKey.publicKey).setScheduleMemo(String(memo || 'Cosign proposal').slice(0, 100))
+    .freezeWith(client);
+  await tx.sign(agentKey);
+  return { tx, amountInRaw, minOutRaw, deadlineSec };
+}
+
+export async function scheduleBuy(args) {
+  const { tx, minOutRaw } = await buildScheduledBuy(args);
+  const { receipt, txId } = await submit(tx, args.client, 'schedule create');
+  const info = await new ScheduleInfoQuery().setScheduleId(receipt.scheduleId).execute(args.client);
+  if (info.executed) throw new Error('schedule executed on the agent key alone: threshold guard broken, stop');
+  return { scheduleId: receipt.scheduleId.toString(), scheduledTxId: receipt.scheduledTransactionId?.toString(), tx: txId, minOutRaw: minOutRaw.toString() };
+}
+
+/** Owner co-sign. In the product the owner signs on their own device; in the demo the page calls this server-side. */
+export async function cosign({ client, ownerKey, scheduleId, scheduledTxId }) {
+  const tx = new ScheduleSignTransaction().setScheduleId(scheduleId).freezeWith(client);
+  await tx.sign(ownerKey);
+  const { txId } = await submit(tx, client, 'schedule sign');
+  let swapStatus;
+  try { swapStatus = (await new TransactionReceiptQuery().setTransactionId(scheduledTxId).execute(client)).status.toString(); }
+  catch (e) { swapStatus = `receipt error: ${e.message}`; }
+  return { tx: txId, swapStatus };
+}
+
+export async function withdraw({ client, agentKey, scheduleId }) {
+  const tx = new ScheduleDeleteTransaction().setScheduleId(scheduleId).freezeWith(client);
+  await tx.sign(agentKey);
+  return submit(tx, client, 'schedule delete');
+}
+
+/** One HCS trail message. Max 1024 bytes per message on Hedera without chunking: keep records compact. */
+export async function trail({ client, agentKey, topicId, type, body }) {
+  const msg = JSON.stringify({ v: 1, app: 'cosign', type, at: new Date().toISOString(), ...body });
+  if (Buffer.byteLength(msg) > 1024) throw new Error(`trail message ${type} is ${Buffer.byteLength(msg)} bytes > 1024`);
+  const tx = new TopicMessageSubmitTransaction().setTopicId(topicId).setMessage(msg).freezeWith(client);
+  await tx.sign(agentKey);
+  const { receipt, txId } = await submit(tx, client, `trail ${type}`);
+  return { seq: Number(receipt.topicSequenceNumber), tx: txId, type };
+}
