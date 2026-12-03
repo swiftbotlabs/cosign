@@ -124,7 +124,7 @@ export async function trail({ client, agentKey, topicId, type, body }) {
 /**
  * Gas for the scheduled swap, from a read-only simulation (mirror contracts/call, estimate) sent from an account that holds HBAR.
  * Hedera charges at least 80% of the gas limit, so a tight limit matters: the spike's 1.4M limit cost the treasury ~2.4 HBAR.
- * Falls back to 1.2M if the estimate is unavailable.
+ * The limit is capped at 450k from measured use (see below).
  */
 export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
   const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC.HBAR));
@@ -132,6 +132,8 @@ export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
   try {
     const r = await ethCall({ from: fromEvm, to: longZero(IDS.router), data, value: Number(amountInRaw), gas: 1_500_000, estimate: true });
     const est = Number(BigInt(r.result));
-    return { gas: Math.min(1_500_000, Math.max(400_000, Math.ceil(est * 1.15))), estimate: est };
-  } catch { return { gas: 1_200_000, estimate: null }; }
+    // the mirror estimate is far above real use (12-03: estimate 1,024,874, used 197,003) and Hedera bills >= 80% of the limit,
+    // so the limit is 450k (2.3x the measured use) unless the estimate is lower
+    return { gas: Math.min(450_000, Math.ceil(est * 1.15)), estimate: est };
+  } catch { return { gas: 450_000, estimate: null }; }
 }

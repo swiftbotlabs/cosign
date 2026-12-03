@@ -1,6 +1,7 @@
 // After an executed swap: compare what the agent said would happen with what the ledger says happened.
 // Reads only the mirror node. A deviation beyond tolerance pauses the agent (no new proposals until the owner resumes).
-import { MIRROR, getJson, TOKEN, DEC } from './market.mjs';
+import { AbiCoder } from 'ethers';
+import { MIRROR, getJson, DEC } from './market.mjs';
 
 /** Pure check, unit-tested. expected/actual in human token units. */
 export function compare({ expected, minimum, actual, tolerance = 0.01 }) {
@@ -11,19 +12,26 @@ export function compare({ expected, minimum, actual, tolerance = 0.01 }) {
   return { ok: true, reason: 'within tolerance', deviation_pct: +(deviation * 100).toFixed(3) };
 }
 
-/** Token amount the treasury received in the scheduled transaction, from the mirror node's token transfers. */
-export async function receivedInTx({ scheduledTxId, treasury, token }) {
+/**
+ * What the swap actually returned, read from the ledger: the mirror node's contract result for the scheduled call, whose output is
+ * the router's multicall return (bytes[]; the first entry is exactInput's amountOut). HTS transfers made inside the contract are child
+ * records, so the parent transaction's token_transfers list is empty: reading that gave a false 0 on 12-03 (the swap had paid 53.29 SAUCE).
+ * Polls up to ~90 s because the mirror node indexes contract results a little after consensus.
+ */
+export async function receivedInTx({ scheduledTxId, token }) {
   const [acct, ts] = scheduledTxId.replace(/\?scheduled.*/, '').split('@');
   const id = `${acct}-${ts.replace('.', '-')}`;
-  for (let i = 0; i < 15; i++) {
-    const j = await getJson(`${MIRROR}/api/v1/transactions/${id}?scheduled=true`).catch(() => null);
-    const tx = j?.transactions?.[0];
-    if (tx) {
-      const tokenId = TOKEN[token];
-      const credit = (tx.token_transfers || []).filter((t) => t.token_id === tokenId && t.account === treasury).reduce((s, t) => s + Number(t.amount), 0);
-      return { result: tx.result, received: credit / 10 ** DEC[token], consensus: tx.consensus_timestamp, raw: credit };
+  for (let i = 0; i < 30; i++) {
+    const r = await getJson(`${MIRROR}/api/v1/contracts/results/${id}`, undefined, 2).catch(() => null);
+    if (r && r.result) {
+      if (r.result !== 'SUCCESS') return { result: r.result, received: 0, raw: 0n, consensus: r.timestamp, gas_used: r.gas_used };
+      if (r.call_result && r.call_result !== '0x') {
+        const [results] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], r.call_result);
+        const raw = AbiCoder.defaultAbiCoder().decode(['uint256'], results[0])[0];
+        return { result: 'SUCCESS', received: Number(raw) / 10 ** DEC[token], raw, consensus: r.timestamp, gas_used: r.gas_used };
+      }
     }
-    await new Promise((s) => setTimeout(s, 2000));
+    await new Promise((s) => setTimeout(s, 3000));
   }
-  throw new Error(`scheduled tx ${id} not on the mirror node after 30 s`);
+  throw new Error(`contract result for ${id} not on the mirror node after ~90 s`);
 }

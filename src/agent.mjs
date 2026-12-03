@@ -4,6 +4,7 @@
 //   propose               market -> model -> live quote -> policy guard -> HCS proposal -> ScheduleCreate (agent signs)
 //   approve <id>          owner co-sign (ScheduleSign) -> swap runs -> reconcile against the mirror node -> HCS
 //   reject <id>           agent withdraws the schedule (admin key) -> HCS
+//   recheck <id>          re-read the ledger for an executed proposal, correct its reconciliation, lift its pause if now ok
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   status                print state
 import dns from 'node:dns';
@@ -118,10 +119,10 @@ async function approve(client, id) {
   const r = await cosign({ client, ownerKey: keys.owner, scheduleId: rec.schedule.id, scheduledTxId: rec.schedule.scheduled_tx });
   rec.schedule.cosign_tx = r.tx; rec.schedule.swap_status = r.swapStatus;
   rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'approval', body: { id, schedule: rec.schedule.id, signed_by: 'owner (2 of 2)', swap: r.swapStatus } }));
-  const got = await receivedInTx({ scheduledTxId: rec.schedule.scheduled_tx, treasury: s.treasury, token: 'SAUCE' });
+  const got = await receivedInTx({ scheduledTxId: rec.schedule.scheduled_tx, token: 'SAUCE' });
   const c = compare({ expected: rec.proposal.expected_out, minimum: Number(rec.schedule.min_out_raw) / 1e6, actual: got.result === 'SUCCESS' ? got.received : undefined, tolerance: 0.01 });
   rec.status = got.result === 'SUCCESS' ? 'executed' : 'failed';
-  rec.schedule.executed_at = got.consensus; rec.schedule.actual_out = got.received;
+  rec.schedule.executed_at = got.consensus; rec.schedule.actual_out = got.received; rec.schedule.gas_used = got.gas_used;
   rec.schedule.reconciliation = { expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason };
   rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, result: got.result, expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok } }));
   s.history.push({ at: Date.now(), hbar_value: rec.proposal.amount, id });
@@ -130,6 +131,25 @@ async function approve(client, id) {
     rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'pause', body: { id, reason: c.reason } }));
   }
   writeState(s); save(rec); log(id, rec.status, JSON.stringify(rec.schedule.reconciliation));
+}
+
+// Re-read the ledger for an executed proposal and correct its reconciliation. Posts the corrected result to the trail; if it is
+// now within tolerance and the pause came from this proposal, the pause is lifted (and that is posted too).
+async function recheck(client, id) {
+  const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
+  if (!rec.schedule?.scheduled_tx) throw new Error(`proposal ${id} has no executed schedule`);
+  const got = await receivedInTx({ scheduledTxId: rec.schedule.scheduled_tx, token: 'SAUCE' });
+  const c = compare({ expected: rec.proposal.expected_out, minimum: Number(rec.schedule.min_out_raw) / 1e6, actual: got.result === 'SUCCESS' ? got.received : undefined, tolerance: 0.01 });
+  const before = rec.schedule.reconciliation;
+  rec.status = got.result === 'SUCCESS' ? 'executed' : 'failed';
+  rec.schedule.actual_out = got.received; rec.schedule.gas_used = got.gas_used;
+  rec.schedule.reconciliation = { expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason, corrected_from: before ? { actual: before.actual, reason: before.reason } : null };
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, recheck: true, result: got.result, expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, note: 'corrects the earlier reading (wrong source: parent tx token list)' } }));
+  if (c.ok && s.paused?.id === id) {
+    rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'resume', body: { after: id, why: 'recheck within tolerance' } }));
+    s.paused = null; writeState(s);
+  }
+  save(rec); log(id, 'recheck', JSON.stringify(rec.schedule.reconciliation), s.paused ? 'still paused' : 'not paused');
 }
 
 async function reject(client, id) {
@@ -151,6 +171,7 @@ async function main() {
     else if (cmd === 'propose') await doPropose(client);
     else if (cmd === 'approve') await approve(client, arg);
     else if (cmd === 'reject') await reject(client, arg);
+    else if (cmd === 'recheck') await recheck(client, arg);
     else if (cmd === 'resume') { const s = readState(); if (LIVE && s.paused) await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'resume', body: { after: s.paused.id } }); s.paused = null; writeState(s); log('resumed'); }
     else throw new Error(`unknown command ${cmd}`);
   } finally { client.close(); }

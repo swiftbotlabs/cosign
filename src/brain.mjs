@@ -65,5 +65,6 @@ export async function propose(input) {
       return { proposal, model, raw, skipped: errors };
     } catch (e) { errors.push(`${model}: ${e.message}`); }
   }
+  if (!input._retry) { await new Promise((r) => setTimeout(r, 20000)); return propose({ ...input, _retry: true }).catch((e) => { throw new Error(`${errors.join('; ')} | retry: ${e.message}`); }); }
   throw new Error(`no model answered: ${errors.join('; ')}`);
 }
