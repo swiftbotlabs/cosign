@@ -27,3 +27,16 @@ if (proposal.action === 'swap' && typeof proposal.amount === 'number' && proposa
 const verdict = checkProposal(proposal, { policy, quote: q, treasury_hbar: treasury.hbar, treasury_sauce: treasury.sauce, sauce_per_hbar: market.sauce_per_hbar, history });
 console.log('live quote', JSON.stringify(q));
 console.log('guard', JSON.stringify(verdict));
+
+// full record for the co-sign page and the HCS trail
+const rec = {
+  id: `p-${Date.now()}`, created_at: new Date().toISOString(), status: verdict.ok ? 'awaiting_owner' : 'refused_by_guard',
+  model, market, treasury, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target },
+  proposal, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, guard: verdict,
+  schedule: null, // { id, tx, hashscan } once scheduled by the agent (live only)
+  trail: [],      // HCS messages { seq, type, at, tx }
+};
+fs.mkdirSync(new URL('../data/proposals/', import.meta.url), { recursive: true });
+const f = new URL(`../data/proposals/${rec.id}.json`, import.meta.url);
+fs.writeFileSync(f, JSON.stringify(rec, null, 2));
+console.log('record', f.pathname);

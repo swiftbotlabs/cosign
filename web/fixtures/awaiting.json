@@ -1,0 +1,122 @@
+{
+  "id": "p-1796318524288",
+  "created_at": "2026-12-03T17:22:04.288Z",
+  "status": "awaiting_owner",
+  "model": "openai/gpt-oss-120b",
+  "market": {
+    "at": "2026-12-03T17:21:52.212Z",
+    "hbar_usd": 0.0522,
+    "sauce_per_hbar": 51.946514,
+    "sauce_usd_7d_avg": null,
+    "sauce_usd_24h_change_pct": null,
+    "candles_7d": 168,
+    "pool_liquidity": 2382249599571,
+    "pool_tick": -6520
+  },
+  "treasury": {
+    "hbar": 4,
+    "sauce": 0,
+    "value_in_hbar": 4,
+    "sauce_share_pct": 0,
+    "hbar_to_swap_for_target": 0.8
+  },
+  "policy": {
+    "name": "Cosign treasury policy v1",
+    "hash": "704bceae6f20336b75f473e867a79eaf47ce80c63726cda61fe37b1ac2aac6ea",
+    "rules": [
+      {
+        "id": "R1",
+        "text": "Only swap along allowed pairs: HBAR -> SAUCE and SAUCE -> HBAR on SaucerSwap V2 pool fee 0.30%."
+      },
+      {
+        "id": "R2",
+        "text": "One move is at most 2 HBAR (or its SAUCE equivalent at the live quote)."
+      },
+      {
+        "id": "R3",
+        "text": "All moves in a rolling 24 hours add up to at most 5 HBAR."
+      },
+      {
+        "id": "R4",
+        "text": "Slippage tolerance is at most 3%."
+      },
+      {
+        "id": "R5",
+        "text": "At least 30 minutes between two moves."
+      },
+      {
+        "id": "R6",
+        "text": "The treasury keeps at least 1 HBAR after any move."
+      },
+      {
+        "id": "R7",
+        "text": "The expected output the agent states must match the live quote within 0.5%."
+      },
+      {
+        "id": "R8",
+        "text": "Every move is co-signed by the owner (2-of-2 threshold key); the agent alone cannot execute."
+      },
+      {
+        "id": "R9",
+        "text": "Target allocation: 20% of treasury value in SAUCE. Rebalance only when SAUCE is outside 15%-25%, and only back toward 20%."
+      }
+    ],
+    "limits": {
+      "pairs": [
+        [
+          "HBAR",
+          "SAUCE"
+        ],
+        [
+          "SAUCE",
+          "HBAR"
+        ]
+      ],
+      "max_per_move_hbar": 2,
+      "max_per_day_hbar": 5,
+      "max_slippage": 0.03,
+      "cooldown_minutes": 30,
+      "min_reserve_hbar": 1,
+      "quote_tolerance": 0.005
+    },
+    "target": {
+      "sauce_share": 0.2,
+      "band": [
+        0.15,
+        0.25
+      ]
+    }
+  },
+  "proposal": {
+    "action": "swap",
+    "from": "HBAR",
+    "to": "SAUCE",
+    "amount": 0.8,
+    "reasons": [
+      "The treasury currently holds 0 SAUCE (0% of value) but the target allocation is 20% SAUCE.",
+      "Swapping 0.8 HBAR at the live rate (51.946514 SAUCE per HBAR) yields about 41.4 SAUCE, moving the SAUCE share to roughly 20% of the treasury value.",
+      "The move obeys all policy rules: it uses an allowed pair (R1), is ≤2 HBAR (R2), keeps ≥1 HBAR after the swap (R6), stays within the 24‑hour 5 HBAR limit, respects the 30‑minute interval (R5), and the expected output matches the quote within 0.5% (R7)."
+    ],
+    "policy_rules_cited": [
+      "R1",
+      "R2",
+      "R4",
+      "R6",
+      "R7",
+      "R9"
+    ],
+    "expected_out": 41.4325395,
+    "max_slippage": 0.03,
+    "policy_hash": "704bceae6f20336b75f473e867a79eaf47ce80c63726cda61fe37b1ac2aac6ea"
+  },
+  "live_quote": {
+    "out": 41.557462,
+    "hbar_value_of_in": 0.8
+  },
+  "guard": {
+    "ok": true,
+    "violations": []
+  },
+  "schedule": null,
+  "trail": []
+}
