@@ -45,6 +45,20 @@ async function treasuryBalances(treasury) {
 async function setup(client) {
   const s = readState();
   if (s.treasury) { log('already set up', s.treasury, s.topic); return; }
+  const reuse = (process.argv.find((a) => a.startsWith('--treasury=')) || '').split('=')[1];
+  if (reuse) {
+    // reuse a treasury made earlier (the spike's): its key must be the 2-of-2 KeyList of exactly these two keys
+    const a = await getJson(`${MIRROR}/api/v1/accounts/${reuse}`);
+    const k = a.key?.key || '';
+    if (!(a.key?._type === 'ProtobufEncoded' && k.startsWith('2a') && k.includes('0802') && k.includes(keys.agent.publicKey.toStringRaw()) && k.includes(keys.owner.publicKey.toStringRaw())))
+      throw new Error(`${reuse} is not the agent+owner 2-of-2 treasury`);
+    const topic = await submit(new TopicCreateTransaction().setSubmitKey(keys.agent.publicKey).setTopicMemo('Cosign trail'), client, 'topic create');
+    Object.assign(s, { treasury: reuse, topic: topic.receipt.topicId.toString(), created_at: new Date().toISOString() });
+    writeState(s);
+    const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'policy', body: { treasury: s.treasury, threshold: '2of2', policy_hash, policy: policy.name, rules: policy.rules.map((r) => r.id) } });
+    log('treasury (reused)', s.treasury, hashscan('account', s.treasury)); log('topic', s.topic, hashscan('topic', s.topic), 'policy seq', m.seq);
+    return;
+  }
   const tx = new AccountCreateTransaction().setKeyWithoutAlias(new KeyList([keys.agent.publicKey, keys.owner.publicKey], 2))
     .setInitialBalance(new Hbar(Number(process.env.TREASURY_HBAR || 6))).setMaxAutomaticTokenAssociations(10)
     .setAccountMemo('Cosign treasury (2 of 2: agent + owner)');
