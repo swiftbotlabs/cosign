@@ -9,6 +9,7 @@
 //   deposit <hbar>        pay HBAR into the treasury from the operating account (a customer payment; nothing leaves the treasury)
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   status                print state
+// The hourly loop (scripts/loop.mjs) imports doPropose, expireStale and the state helpers from here.
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
 import fs from 'node:fs';
@@ -18,7 +19,7 @@ import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction } from 
 import { snapshot, quote, MIRROR, getJson, DEC, gasPriceTinybar } from './market.mjs';
 import { propose } from './brain.mjs';
 import { checkProposal, policyHash } from './policy.mjs';
-import { planOptions, trailSummary, SWAP_GAS } from './options.mjs';
+import { planOptions, trailSummary, trailType, SWAP_GAS } from './options.mjs';
 import { LIVE, loadKeys, makeClient, submit, buildScheduledSwap, scheduleBuy, cosign, withdraw, trail, estimateBuyGas, approveRouterAllowance, simulateSwap } from './hedera.mjs';
 import { TransferTransaction } from '@hiero-ledger/sdk';
 import { compare, receivedInTx } from './reconcile.mjs';
@@ -31,15 +32,15 @@ fs.mkdirSync(PROPS, { recursive: true });
 const STATE = new URL('state.json', DATA);
 const policy = JSON.parse(fs.readFileSync(new URL('policy.json', ROOT)));
 const policy_hash = policyHash(policy);
-const readState = () => (fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE)) : { history: [], paused: null });
-const writeState = (s) => fs.writeFileSync(STATE, JSON.stringify(s, null, 2));
-const recFile = (id) => { if (!/^p-[a-z0-9-]{1,40}$/.test(id)) throw new Error('bad id'); return new URL(`${id}.json`, PROPS); };
-const save = (rec) => fs.writeFileSync(recFile(rec.id), JSON.stringify(rec, null, 2));
+export const readState = () => (fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE)) : { history: [], paused: null });
+export const writeState = (s) => fs.writeFileSync(STATE, JSON.stringify(s, null, 2));
+export const recFile = (id) => { if (!/^p-[a-z0-9-]{1,40}$/.test(id)) throw new Error('bad id'); return new URL(`${id}.json`, PROPS); };
+export const save = (rec) => fs.writeFileSync(recFile(rec.id), JSON.stringify(rec, null, 2));
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const hashscan = (kind, id) => `https://hashscan.io/testnet/${kind}/${id}`;
 
-const keys = loadKeys();
-async function operator() {
+export const keys = loadKeys();
+export async function operator() {
   const a = await getJson(`${MIRROR}/api/v1/accounts/${keys.agentEvm}`);
   return a.account;
 }
@@ -52,7 +53,7 @@ function offlineProposal(plan) {
     reasons: [`SAUCE is ${plan.share_now_pct}% of the treasury; option ${o.id} moves it to ${o.sauce_share_after_pct}%.`] } };
 }
 
-async function treasuryBalances(treasury) {
+export async function treasuryBalances(treasury) {
   const a = await getJson(`${MIRROR}/api/v1/accounts/${treasury}`);
   const sauce = (a.balance.tokens || []).find((t) => t.token_id === '0.0.1183558');
   return { hbar: a.balance.balance / 1e8, sauce: sauce ? Number(sauce.balance) / 1e6 : 0 };
@@ -92,7 +93,11 @@ async function setup(client) {
   log('treasury', s.treasury, hashscan('account', s.treasury)); log('topic', s.topic, hashscan('topic', s.topic), 'policy seq', m.seq);
 }
 
-async function doPropose(client) {
+/**
+ * One decision. opts.noSchedule: a reason why no schedule may be created this time (the loop's daily cap or a low operator
+ * balance); a passing swap is then recorded and posted as a proposal that was not scheduled. opts.by: 'loop' | undefined (CLI).
+ */
+export async function doPropose(client, opts = {}) {
   const s = readState();
   if (s.paused) throw new Error(`agent is paused since ${s.paused.at}: ${s.paused.reason}. Owner must run "resume".`);
   const treasuryId = s.treasury || '0.0.9999999';
@@ -127,15 +132,16 @@ async function doPropose(client) {
     if (!simulation.ok) guard.ok = false, guard.violations.push({ rule: 'SIM', msg: `simulated swap failed: ${simulation.error}` });
   }
   const option = plan.options.find((o) => o.from === proposal?.from && o.amount === proposal?.amount)?.id || null;
-  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), status: guard.ok ? (proposal.action === 'hold' ? 'hold' : 'awaiting_owner') : 'refused_by_guard', model, market, treasury, options: plan, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, chosen_option: option, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
+  const blocked = guard.ok && proposal.action === 'swap' && opts.noSchedule ? String(opts.noSchedule).slice(0, 80) : null;
+  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked, status: guard.ok ? (proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : 'awaiting_owner') : 'refused_by_guard', model, market, treasury, options: plan, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, chosen_option: option, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
   save(rec); log('proposal', rec.id, rec.status, JSON.stringify(guard.violations));
   const summary = trailSummary(rec);
   if (!LIVE) {
-    if (guard.ok && proposal.action === 'swap') { const { tx } = await buildScheduledSwap({ client, agentKey: keys.agent, treasury: treasuryId, proposal, liveQuoteRaw: q.out_raw }); log('dry: schedule built offline,', tx.toBytes().length, 'bytes; nothing sent'); }
+    if (guard.ok && proposal.action === 'swap' && !blocked) { const { tx } = await buildScheduledSwap({ client, agentKey: keys.agent, treasury: treasuryId, proposal, liveQuoteRaw: q.out_raw }); log('dry: schedule built offline,', tx.toBytes().length, 'bytes; nothing sent'); }
     return rec;
   }
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: guard.ok ? 'proposal' : 'refused', body: summary }));
-  if (guard.ok && proposal.action === 'swap') {
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: trailType(rec), body: summary }));
+  if (guard.ok && proposal.action === 'swap' && !blocked) {
     const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
     const g = proposal.from === 'HBAR' ? await estimateBuyGas({ fromEvm: keys.agentEvm, proposal, minOutRaw }) : { gas: SWAP_GAS.sell, estimate: null };
     log('gas', g.gas, 'estimate', g.estimate);
@@ -186,6 +192,35 @@ async function recheck(client, id) {
   save(rec); log(id, 'recheck', JSON.stringify(rec.schedule.reconciliation), s.paused ? 'still paused' : 'not paused');
 }
 
+/**
+ * A schedule the owner has not co-signed within the window is withdrawn by the agent (ScheduleDelete; the agent is the schedule's
+ * admin), so a stale quote can never execute later. If the network already removed it, that is recorded the same way.
+ * Returns the record's new status: 'expired' | 'executed_outside_agent'.
+ */
+export async function expireStale(client, id, { windowMin }) {
+  const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
+  if (rec.status !== 'awaiting_owner' || !rec.schedule) throw new Error(`proposal ${id} is ${rec.status}`);
+  let withdrawn = false, note = 'withdrawn by the agent (ScheduleDelete)';
+  try { await withdraw({ client, agentKey: keys.agent, scheduleId: rec.schedule.id }); withdrawn = true; }
+  catch (e) {
+    const m = String(e?.message || e);
+    if (/SCHEDULE_ALREADY_EXECUTED/.test(m)) { rec.status = 'executed_outside_agent'; save(rec); return rec.status; }
+    if (!/INVALID_SCHEDULE_ID|SCHEDULE_ALREADY_DELETED|SCHEDULE_PENDING_EXPIRATION|SCHEDULE_ALREADY_EXPIRED/.test(m)) throw e;
+    note = `already gone on the network (${m.match(/[A-Z_]{12,}/)?.[0] || 'status'})`;
+  }
+  rec.status = 'expired'; rec.schedule.expired = { at: new Date().toISOString(), window_min: windowMin, withdrawn, note };
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'expired', body: { id, schedule: rec.schedule.id, window_min: windowMin, withdrawn, note } }));
+  save(rec); log(id, 'expired:', note);
+  return rec.status;
+}
+
+/** Proposal records waiting for the owner that have a schedule on the network. */
+export function listAwaiting() {
+  return fs.readdirSync(PROPS).filter((f) => /^p-[a-z0-9-]{1,40}\.json$/.test(f))
+    .map((f) => JSON.parse(fs.readFileSync(new URL(f, PROPS))))
+    .filter((r) => r.status === 'awaiting_owner' && r.schedule?.id);
+}
+
 async function reject(client, id) {
   const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
   if (rec.status !== 'awaiting_owner' || !rec.schedule) throw new Error(`proposal ${id} is ${rec.status}`);
@@ -227,4 +262,5 @@ async function main() {
     else throw new Error(`unknown command ${cmd}`);
   } finally { client.close(); }
 }
-main().catch((e) => { console.error('FAIL', e.message); process.exit(1); });
+// run the CLI only when this file is the entry point (the loop imports it)
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main().catch((e) => { console.error('FAIL', e.message); process.exit(1); });

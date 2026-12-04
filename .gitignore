@@ -5,3 +5,4 @@ spike/run-*.json
 data/
 STATUS-finish.md
 RUNBOOK-final.md
+*.bak-*

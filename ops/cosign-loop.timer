@@ -1,0 +1,13 @@
+# Runs cosign-loop.service every 60 minutes. Enable: systemctl --user enable --now cosign-loop.timer
+[Unit]
+Description=Cosign treasury agent: hourly decision cycle
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=60min
+RandomizedDelaySec=60
+Persistent=false
+Unit=cosign-loop.service
+
+[Install]
+WantedBy=timers.target

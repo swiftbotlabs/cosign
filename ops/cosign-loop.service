@@ -1,0 +1,21 @@
+# Cosign agent: one decision cycle (scripts/loop.mjs). Started by cosign-loop.timer every 60 minutes.
+# Install (user units):  cp ops/cosign-loop.service ops/cosign-loop.timer ~/.config/systemd/user/ && systemctl --user daemon-reload
+[Unit]
+Description=Cosign treasury agent: one decision cycle (holds, refusals and proposals go on the HCS trail)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/ethglobal-agentic/cosign
+Environment=COSIGN_LIVE=1
+Environment=COSIGN_LOOP_DIR=/data/ethglobal-agentic/cosign-loop
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node scripts/loop.mjs
+# a cycle normally takes 20-90 s (model call + quotes + HCS receipts); the script also stops itself at 10 min
+TimeoutStartSec=12min
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0027

@@ -67,16 +67,24 @@ export async function planOptions({ policy, policy_hash, treasury, sauce_per_hba
   return out;
 }
 
+/** HCS message type for a decision: a refusal, a hold (no move; posted so idle hours are on the record too), or a proposal. */
+export function trailType(rec) {
+  if (!rec.guard?.ok) return 'refused';
+  return rec.proposal?.action === 'hold' ? 'hold' : 'proposal';
+}
+
 /** The proposal as an HCS message: decision, numbers, guard verdict and the model's reasons, cut to fit Hedera's 1024 bytes. */
 export function trailSummary(rec) {
   const p = rec.proposal || {};
   const base = { id: rec.id, action: p.action, amount: p.amount, from: p.from, to: p.to, expected_out: p.expected_out, live_quote: rec.live_quote?.out,
     option: rec.chosen_option ?? null, sim_out: rec.simulation?.out ?? null, model: rec.model, policy_hash: rec.policy?.hash,
-    guard: rec.guard.ok ? 'pass' : rec.guard.violations.map((v) => v.rule) };
+    guard: rec.guard.ok ? 'pass' : rec.guard.violations.map((v) => v.rule),
+    share_pct: rec.options?.share_now_pct ?? rec.treasury?.sauce_share_pct ?? null, by: rec.by || 'cli',
+    ...(rec.not_scheduled ? { scheduled: false, why_not: String(rec.not_scheduled).slice(0, 80) } : {}) };
   const reasons = Array.isArray(p.reasons) ? p.reasons.filter((r) => typeof r === 'string').slice(0, 3) : [];
   for (const cap of [240, 160, 100, 60, 0]) {
     const m = { ...base, reasons: cap ? reasons.map((r) => r.slice(0, cap)) : [] };
-    if (Buffer.byteLength(JSON.stringify({ v: 1, app: 'cosign', type: 'proposal', at: new Date().toISOString(), ...m })) <= 1000) return m;
+    if (Buffer.byteLength(JSON.stringify({ v: 1, app: 'cosign', type: trailType(rec), at: new Date().toISOString(), ...m })) <= 1000) return m;
   }
   return base;
 }

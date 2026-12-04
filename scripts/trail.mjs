@@ -35,9 +35,12 @@ if (!msgs.length) { console.error(`no messages on topic ${topic}`); process.exit
 const summary = (b) => {
   const t = b.type;
   if (t === 'policy') return `treasury ${clean(b.treasury, 20)} ${clean(b.threshold, 8)}, policy ${clean(b.policy_hash, 12)}…`;
+  if (t === 'hold') return `HOLD, SAUCE ${b.share_pct ?? '?'}%${b.by === 'loop' ? ' (hourly loop)' : ''}: ${clean(Array.isArray(b.reasons) ? b.reasons[0] : '', 90)}`;
+  if (t === 'expired') return `schedule ${clean(b.schedule, 20)} not co-signed within ${b.window_min} min: ${clean(b.note, 50)}`;
+  if (t === 'identity') return `agent identity ${clean(b.uaid, 40)}… profile ${clean(b.profile, 24)}`;
   if (t === 'proposal' || t === 'refused') {
     const g = Array.isArray(b.guard) ? `REFUSED ${b.guard.map((x) => clean(x, 6)).join(',')}` : clean(b.guard, 10);
-    return `${clean(b.action, 6)} ${b.amount ?? ''} ${clean(b.from, 6)}->${clean(b.to, 6)}, expects ${b.expected_out ?? '?'}${b.live_quote != null ? ` (quote ${b.live_quote})` : ''}, guard ${g}${b.model ? `, ${clean(b.model, 30)}` : ''}`;
+    return `${clean(b.action, 6)} ${b.amount ?? ''} ${clean(b.from, 6)}->${clean(b.to, 6)}, expects ${b.expected_out ?? '?'}${b.live_quote != null ? ` (quote ${b.live_quote})` : ''}, guard ${g}${b.model ? `, ${clean(b.model, 30)}` : ''}${b.scheduled === false ? `, NOT scheduled: ${clean(b.why_not, 40)}` : ''}`;
   }
   if (t === 'scheduled') return `schedule ${clean(b.schedule, 20)} signed by ${clean(b.signed_by, 24)}`;
   if (t === 'approval') return `schedule ${clean(b.schedule, 20)} co-signed by ${clean(b.signed_by, 24)}: ${clean(b.swap, 20)}`;
