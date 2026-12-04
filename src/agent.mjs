@@ -6,7 +6,9 @@
 //   reject <id>           agent withdraws the schedule (admin key) -> HCS
 //   recheck <id>          re-read the ledger for an executed proposal, correct its reconciliation, lift its pause if now ok
 //   allow <sauce>         owner + agent sign a capped SAUCE allowance to the router (needed for sells)
-//   deposit <hbar>        pay HBAR into the treasury from the operating account (a customer payment; nothing leaves the treasury)
+//   deposit <hbar> [--from customer]  pay HBAR into the treasury: from the operating account (default), or from the separate customer
+//                         account (its own key signs, it pays the fee); the trail names the payer account. Nothing leaves the treasury.
+//   customer-setup <hbar> create the customer account (new key -> ~/agent/secrets/hedera_customer.env mode 600; funded by the operator)
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   policy v1|v2          owner switches the policy: owner key signs the new hash, the agent posts it on the trail (live)
 //   grant-tier <hbar>     treasury grants the agent an HBAR allowance for the autonomy tier (both keys sign; 0 revokes) (live)
@@ -33,7 +35,9 @@ import { readSignals, signalsCompact } from './signals.mjs';
 import { planOptionsV2, differsFromBand, overrideBody } from './judgment.mjs';
 import { buyGasLimit } from './fees.mjs';
 import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas, settleTx, findRepayments, repayMemo } from './autonomy.mjs';
-import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR } from './risk.mjs';
+import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR, RISK_VALID_MIN } from './risk.mjs';
+import { fetchSignalX402, checkSignalMsg, buildX402Transfer } from './x402.mjs';
+import { readCustomerSecret, buildCustomerDeposit, createCustomer, customerClient } from './customer.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 // COSIGN_DATA_DIR: keep a rehearsal's state and records apart from the real ones (default: data/ in the repo)
@@ -196,11 +200,45 @@ function offlineProposalV2(plan) {
   return { model, proposal: { ...base, action: 'swap', from: o.from, to: o.to, amount: o.amount, expected_out: o.expected_out, option_id: o.id, decision: o.kind, reasons: [`Band rule: SAUCE is ${plan.share_now_pct}%; option ${o.id} moves it to ${o.sauce_share_after_pct}%.`] } };
 }
 
-/** Everything the v2 decision reads, read-only. Exported for `signals` (print) and tests of the live shape. */
-export async function readV2Inputs({ agentId, treasuryId, market }) {
+/**
+ * The risk agent's signal over HTTP behind its x402-style paywall (COSIGN_RISK_URL, scripts/risk-server.mjs): GET -> 402 -> one payment
+ * whose memo binds the server's nonce -> X-PAYMENT -> the signed signal, checked against the registered key and against the risk topic.
+ * That one transfer is also the per-signal payment (never a second one). Pays only when LIVE and `pay` (a decision); otherwise it reads
+ * the 402 and pays nothing. If the HTTP path fails, the signal is read from the risk topic as before (a payment already made is cited).
+ */
+async function readRiskX402({ client, agentId, pay }) {
+  const cfg = readRiskCfg(); if (!cfg) return { ok: false, why: 'no risk agent configured' };
+  const url = process.env.COSIGN_RISK_URL;
+  const payFn = LIVE && pay ? async ({ payTo, amountTinybar, memo, topicSeq }) => {
+    if (payTo !== cfg.account || amountTinybar !== Math.round(RISK_PRICE_HBAR * 1e8)) throw new Error('payment outside the registered risk agent and price');
+    const tx = buildX402Transfer({ client, payer: agentId, payTo, amountTinybar, memo });
+    const txId = tx.transactionId.toString();
+    const st = readState(); st.risk_paid = [...(st.risk_paid || []), topicSeq].slice(-500); writeState(st); // marked BEFORE sending: never paid twice
+    try { await submit(tx, client, 'x402 risk payment'); }
+    catch (e) {
+      const r = await settleTx(txId, { waitMs: 60_000 });
+      if (!(r.state === 'done' && r.result === 'SUCCESS')) throw new Error(`${String(e.message).slice(0, 60)} -> ledger: ${r.state} ${r.result || ''}`);
+    }
+    return txId;
+  } : null;
+  const onLedger = async (seq, body) => {
+    const m = await getJson(`${MIRROR}/api/v1/topics/${cfg.topic}/messages/${Number(seq)}`, undefined, 3).catch(() => null);
+    const c = checkSignalMsg(m, cfg, Date.now(), RISK_VALID_MIN + 10);
+    return c.ok && c.body.sig === body?.sig;
+  };
+  const r = await fetchSignalX402({ url, cfg, pay: payFn, payer: agentId, alreadyPaid: (k) => (readState().risk_paid || []).includes(k), onLedger, log });
+  if (r.ok) { log('x402: signal', r.x402.topicSeq, 'paid', r.x402.tx, 'and delivered'); return r; }
+  log('x402:', r.why);
+  const t = await readRiskSignal(cfg); // the signal is public on the risk topic too
+  if (t.ok && r.paid && `${t.topic}#${t.seq}` === r.paid.topicSeq) return { ...t, x402: { ...r.paid, url, delivered: false, why: String(r.why).slice(0, 120) } };
+  return { ...t, ...(r.requirements ? { x402_probe: { ...r.requirements, note: String(r.why).slice(0, 80) } } : {}) };
+}
+
+/** Everything the v2 decision reads, read-only unless `pay` (a live decision paying for the risk signal over x402). */
+export async function readV2Inputs({ agentId, treasuryId, market, client, pay = false }) {
   const [signals, risk, allowance, gasPrice, est] = await Promise.all([
     readSignals({ cacheDir: path.join(fileURLToPath(DATA), 'cache') }),
-    readRiskSignal(readRiskCfg()),
+    process.env.COSIGN_RISK_URL ? readRiskX402({ client, agentId, pay }) : readRiskSignal(readRiskCfg()),
     treasuryId ? readAllowance({ treasury: treasuryId, agent: agentId }).catch(() => null) : null,
     gasPriceTinybar(),
     treasuryId ? estimateAutonomousGas({ fromEvm: keys.agentEvm, treasury: treasuryId }) : null,
@@ -223,7 +261,7 @@ async function doProposeV2(client, opts = {}) {
   const sv = bal.sauce / market.sauce_per_hbar;
   const treasury = { ...bal, value_in_hbar: +(bal.hbar + sv).toFixed(6), sauce_share_pct: +((sv / (bal.hbar + sv)) * 100).toFixed(2), ...(fakeT ? { rehearsal: true } : {}) };
   const history = s.history.filter((h) => h.at > Date.now() - 24 * 3600e3);
-  const inputs = opts.inputs || await readV2Inputs({ agentId, treasuryId: s.treasury, market });
+  const inputs = opts.inputs || await readV2Inputs({ agentId, treasuryId: s.treasury, market, client, pay: true });
   const { signals, risk, fee_inputs } = inputs;
   const allowance = fakeA ? { granted_hbar: Number(fakeA), remaining_hbar: Number(fakeA), rehearsal: true } : inputs.allowance;
   const ctx = { policy, policy_hash, treasury: bal, sauce_per_hbar: market.sauce_per_hbar, history, quoteFn: quote, signals, risk, allowance, fee_inputs };
@@ -286,7 +324,13 @@ async function doProposeV2(client, opts = {}) {
   // pay the risk agent for the signal this decision used (once per signal), before the decision cites it
   // (each new signal is paid for once, when it is read for a decision: marked paid BEFORE sending, so a crash never pays twice; a
   // payment whose outcome is unclear is checked on the ledger and is cited only if it succeeded)
-  if (risk?.ok && !(s.risk_paid || []).includes(`${risk.topic}#${risk.seq}`)) {
+  if (risk?.ok && risk.x402?.tx) {
+    // paid over x402 while reading the signal: that transfer is this signal's payment (its memo names the signal and the nonce)
+    const via = risk.x402.delivered === false ? 'x402 payment; signal read from the topic' : 'x402';
+    rec.risk_payment = { tx: risk.x402.tx, hbar: RISK_PRICE_HBAR, memo: risk.x402.memo, signal: risk.x402.topicSeq, via, nonce: risk.x402.nonce };
+    rec.v2.paid = risk.x402.tx; if (risk.x402.delivered !== false) rec.v2.x402 = risk.x402.nonce;
+  } else if (risk?.ok && !(readState().risk_paid || []).includes(`${risk.topic}#${risk.seq}`)) {
+    const s = readState(); // fresh: reading the inputs may have written state
     const memo = riskPaymentMemo(risk.topic, risk.seq);
     const tx = new TransferTransaction().setTransactionId(TransactionId.generate(client.operatorAccountId)).addHbarTransfer(agentId, new Hbar(-RISK_PRICE_HBAR)).addHbarTransfer(risk.account, new Hbar(RISK_PRICE_HBAR)).setTransactionMemo(memo).freezeWith(client);
     const txId = tx.transactionId.toString();
@@ -579,16 +623,44 @@ async function main() {
     }
     else if (cmd === 'signals') {
       const s = readState(); const market = await snapshot();
-      console.log(JSON.stringify({ policy: policyFile, market, ...(await readV2Inputs({ agentId: client.operatorAccountId.toString(), treasuryId: s.treasury, market })) }, null, 2));
+      console.log(JSON.stringify({ policy: policyFile, market, ...(await readV2Inputs({ agentId: client.operatorAccountId.toString(), treasuryId: s.treasury, market, client })) }, null, 2));
     }
     else if (cmd === 'deposit') {
-      // the business pays money into its treasury (here: from the operating account A). Anyone can pay in; only both keys pay out.
+      // money paid into the treasury: from the operating account (default) or from the separate customer account (--from customer).
+      // Anyone can pay in; only both keys pay out.
       const s = readState(); const amt = Number(arg);
-      if (!s.treasury || !(amt > 0 && amt <= 10)) throw new Error('usage: deposit <HBAR 0-10> after setup');
+      const fi = process.argv.indexOf('--from'); const from = fi > 0 ? process.argv[fi + 1] : 'operator';
+      if (!['operator', 'customer'].includes(from)) throw new Error('usage: deposit <HBAR> [--from customer]');
+      if (!s.treasury || !(amt > 0 && amt <= 10)) throw new Error('usage: deposit <HBAR 0-10> [--from customer] after setup');
+      if (from === 'customer') {
+        const c = readCustomerSecret();
+        if (s.customer !== c.account) throw new Error(`customer key file names ${c.account}, state.json ${s.customer || 'none'}: run customer-setup`);
+        if (c.account === client.operatorAccountId.toString() || c.account === s.treasury) throw new Error('the customer must be a separate account');
+        const cc = customerClient(c.account, c.key);
+        try {
+          const tx = await buildCustomerDeposit({ client: cc, customerKey: c.key, customer: c.account, treasury: s.treasury, hbar: amt, memo: 'Cosign: customer payment into the treasury' });
+          if (!LIVE) { log('dry: customer deposit built and signed by the customer key offline,', tx.toBytes().length, 'bytes; payer', c.account, '; nothing sent'); return; }
+          const t = await submit(tx, cc, 'customer deposit');
+          const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'deposit', body: { from: c.account, payer: 'customer', to: s.treasury, hbar: amt, tx: t.txId, signed_by: 'customer key only' } });
+          log('customer deposit', amt, 'HBAR', c.account, '->', s.treasury, t.txId, 'trail seq', m.seq);
+        } finally { cc.close(); }
+        return;
+      }
       const op = client.operatorAccountId.toString();
       const t = await submit(new TransferTransaction().addHbarTransfer(op, new Hbar(-amt)).addHbarTransfer(s.treasury, new Hbar(amt)), client, 'deposit');
-      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'deposit', body: { from: op, to: s.treasury, hbar: amt, tx: t.txId } });
+      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'deposit', body: { from: op, payer: 'operator', to: s.treasury, hbar: amt, tx: t.txId } });
       log('deposit', amt, 'HBAR ->', s.treasury, t.txId, 'trail seq', m.seq);
+    }
+    else if (cmd === 'customer-setup') {
+      const s = readState(); const fund = Number(arg);
+      if (!s.treasury) throw new Error('not set up');
+      if (s.customer) { log('customer already set up:', s.customer, hashscan('account', s.customer)); return; }
+      const r = await createCustomer({ opClient: client, fund, live: LIVE, send: submit,
+        findByKey: async (pub) => (await getJson(`${MIRROR}/api/v1/accounts?account.publickey=${pub}&limit=2`, undefined, 3)).accounts?.find((a) => a.key?.key === pub)?.account || null });
+      if (!r.account) { log('dry:', r.dry); return; }
+      if (!LIVE) { log('dry: customer account', r.account, `(${r.resumed}); state.json not changed`); return; }
+      s.customer = r.account; writeState(s);
+      log('customer account', r.account, r.resumed ? `(${r.resumed})` : `funded with ${fund} HBAR`, hashscan('account', r.account), '(key file written, not printed)');
     }
     else if (cmd === 'resume') { const s = readState(); if (LIVE && s.paused) await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'resume', body: { after: s.paused.id } }); s.paused = null; writeState(s); log('resumed'); }
     else throw new Error(`unknown command ${cmd}`);

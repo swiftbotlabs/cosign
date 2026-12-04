@@ -5,6 +5,7 @@
 import { PublicKey } from '@hiero-ledger/sdk';
 import { verifyRisk, riskPaymentMemo } from './risk.mjs';
 import { repayMemo } from './autonomy.mjs';
+import { parseX402Memo } from './x402.mjs';
 
 const DECISION = ['proposal', 'refused', 'hold'];
 const b64 = (s) => { try { return Buffer.from(String(s || ''), 'base64').toString('utf8'); } catch { return ''; } };
@@ -100,6 +101,16 @@ export function checkOverride({ msg, msgs }) {
 }
 
 /**
+ * The payment memo names the signal: the per-signal memo, or the same plus " x402 <nonce>" when it was paid over the x402 endpoint.
+ * A decision that says it paid over x402 (body.x402 = nonce) must carry exactly that nonce.
+ */
+export function memoNamesSignal(memo, topic, seq, x402Nonce) {
+  const px = parseX402Memo(memo);
+  if (x402Nonce != null) return !!(px && px.topic === topic && px.seq === seq && px.nonce === x402Nonce);
+  return memo === riskPaymentMemo(topic, seq) || !!(px && px.topic === topic && px.seq === seq);
+}
+
+/**
  * A paid risk signal.
  * @param decision trail message whose body has paid (SDK tx id) and sig.risk "<regime>:<score>@<seq>"
  * @param pay mirror transaction of the payment; signal { seq, payer, body } from the risk topic; reg { account, topic, public_key, price_hbar }
@@ -116,7 +127,7 @@ export function checkRiskPayment({ decision, pay, signal, reg, ids }) {
     ['the signal was published before the decision', !!(signal && Number(signal.ts) < Number(decision?.ts))],
     ['a successful transfer from the agent to the risk agent paid for it, memo naming the signal',
       !!(pay && pay.result === 'SUCCESS' && pay.name === 'CRYPTOTRANSFER' && String(pay.transaction_id).startsWith(`${ids.agent}-`)
-        && toRisk && toRisk.amount === Math.round((reg.price_hbar ?? 0.01) * 1e8) && b64(pay.memo_base64) === riskPaymentMemo(reg.topic, seq))],
+        && toRisk && toRisk.amount === Math.round((reg.price_hbar ?? 0.01) * 1e8) && memoNamesSignal(b64(pay.memo_base64), reg.topic, seq, decision?.body?.x402))],
   ];
   return { ok: checks.every(([, ok]) => ok), checks, seq };
 }

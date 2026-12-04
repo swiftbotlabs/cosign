@@ -8,6 +8,10 @@
 //                                                        allowance cap held on every approved debit), N overrides of the band rule,
 //                                                        N paid risk-agent signals (signature and payment checked). v2 records found on
 //                                                        the trail are always checked; these flags also require a minimum count.
+//   --x402 N                                             at least N risk signals paid over the x402-style endpoint (the payment memo binds
+//                                                        the server's nonce the decision names; plus every check of a paid signal)
+//   --customer N                                         at least N deposits paid by the separate customer account (its own key and fee,
+//                                                        exact amount to the treasury; customer deposits on the trail are always checked)
 //   --md                                                 print Markdown instead: every timestamp, id and trail number links to HashScan
 //   --md --readme                                        also replace the block between <!-- claims:start --> and <!-- claims:end -->
 //                                                        in README.md (refused unless every claim passes)
@@ -22,6 +26,7 @@ import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
 import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
 import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
+import { checkX402Payment, checkCustomerDeposit } from '../src/claims-r5.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
@@ -35,7 +40,7 @@ const policyV2 = JSON.parse(fs.readFileSync(new URL('../policy-v2.json', import.
 const KNOWN = { [PH]: 'policy.json', [policyHash(policyV2)]: 'policy-v2.json' };
 const POLICIES = { [PH]: policy, [policyHash(policyV2)]: policyV2 };
 const needN = (k) => { const v = opt(k); if (v == null) return null; const n = Number(v); if (!(Number.isInteger(n) && n >= 1 && n <= 1000)) { console.error(`usage: ${k} <1-1000>`); process.exit(2); } return n; };
-const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk');
+const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk'), X402_MIN = needN('--x402'), CUST_MIN = needN('--customer');
 const results = [];
 const DECISION_TYPES = ['proposal', 'refused', 'hold'];
 const out = [];
@@ -256,8 +261,8 @@ if (OVR_MIN != null) claim(ovrOk >= OVR_MIN, `At least ${OVR_MIN} decision(s) wh
 
 const paid = msgs.filter((m) => DECISION_TYPES.includes(m.body?.type) && m.body.paid);
 const regMsg = msgs.filter((m) => m.body?.type === 'risk-agent').at(-1);
-let riskOk = 0;
-if (paid.length || regMsg || RISK_MIN != null) {
+let riskOk = 0, x402Ok = 0;
+if (paid.length || regMsg || RISK_MIN != null || X402_MIN != null) {
   const reg = regMsg?.body || null;
   const riskMsgs = new Map();
   if (reg?.topic && /^0\.0\.\d+$/.test(reg.topic)) {
@@ -275,15 +280,35 @@ if (paid.length || regMsg || RISK_MIN != null) {
     const pid = mirrorTxId(d.body.paid);
     const pay = pid ? (await getJson(`${MIRROR}/api/v1/transactions/${pid}`).catch(() => ({}))).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') || null : null;
     const seq = Number((/@(\d+)$/.exec(String(d.body.sig?.risk || '')) || [])[1]);
-    const c = checkRiskPayment({ decision: d, pay, signal: riskMsgs.get(seq) || null, reg, ids: { agent: COSIGN.agent } });
+    const viaX = d.body.x402 != null;
+    const c = (viaX ? checkX402Payment : checkRiskPayment)({ decision: d, pay, signal: riskMsgs.get(seq) || null, reg, ids: { agent: COSIGN.agent } });
     const dup = seenSeq.has(seq); seenSeq.add(seq);
-    if (c.ok && !dup) riskOk++;
+    if (c.ok && !dup) { riskOk++; if (viaX) x402Ok++; }
     const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
-    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once`,
+    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once${viaX ? ', over the x402-style endpoint (Hedera-native settlement, nonce in the memo, verified on the mirror node)' : ''}`,
       `signal ${safe(d.body.sig?.risk)} on ${reg ? TOP(reg.topic) : 'unregistered topic'}; payment ${pay ? L(`${(pay.transfers || []).find((x) => x.account === reg?.account)?.amount / 1e8} HBAR`, `https://hashscan.io/testnet/transaction/${pay.consensus_timestamp}`) : 'not found'} ${pay ? T(pay.consensus_timestamp) : ''}; decision ${S(d.seq)}${dup ? '; DUPLICATE payment for the same signal' : ''}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
   }
 }
 if (RISK_MIN != null) claim(riskOk >= RISK_MIN, `At least ${RISK_MIN} risk-agent signal(s) used, verified and paid`, `${riskOk}`);
+if (X402_MIN != null) claim(x402Ok >= X402_MIN, `At least ${X402_MIN} risk signal(s) bought over the x402-style endpoint`, `${x402Ok}`);
+
+// 7d deposits paid by the separate customer account (round 5)
+const custDeps = msgs.filter((m) => m.body?.type === 'deposit' && m.body.payer === 'customer');
+let custOk = 0;
+for (const d of custDeps) {
+  try {
+    const tid = mirrorTxId(d.body.tx);
+    const tx = tid ? (await getJson(`${MIRROR}/api/v1/transactions/${tid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') || null : null;
+    const account = /^0\.0\.\d+$/.test(String(d.body.from)) ? await getJson(`${MIRROR}/api/v1/accounts/${d.body.from}`) : null;
+    if (account?.account) known[account.account] = 'account';
+    const c = checkCustomerDeposit({ msg: d, tx, account, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury }, agentKey, ownerKey });
+    if (c.ok) custOk++;
+    const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+    claim(c.ok, `Deposit ${S(d.seq)}: ${safe(d.body.hbar)} HBAR paid into the treasury by the customer account ${ACC(String(d.body.from))}, not by the agent`,
+      `${tx ? L('CryptoTransfer', `https://hashscan.io/testnet/transaction/${tx.consensus_timestamp}`) : 'no transfer found'} ${tx ? T(tx.consensus_timestamp) : ''} ${tx?.result || ''}, sent and paid by ${safe(String(tx?.transaction_id || '').split('-')[0])}; customer key ${safe(String(account?.key?.key || '').slice(0, 10))}… (agent ${agentKey?.slice(0, 10)}…, owner ${ownerKey?.slice(0, 10)}…)${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+  } catch (e) { claim(false, `Deposit ${S(d.seq)} by the customer: read back from the mirror node`, `could not read it: ${safe(String(e.message).slice(0, 160))}`); }
+}
+if (CUST_MIN != null) claim(custOk >= CUST_MIN, `At least ${CUST_MIN} deposit(s) paid by a separate customer account`, `${custOk}${custDeps.length ? `: ${custDeps.map((d) => S(d.seq)).join(', ')}` : ''}`);
 
 // 8 the hourly loop (optional: --loop N)
 const holds = msgs.filter((m) => m.body?.by === 'loop' && ['hold', 'proposal', 'refused'].includes(m.body?.type));

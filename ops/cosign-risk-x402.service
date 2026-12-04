@@ -1,0 +1,30 @@
+# Cosign risk agent: its signed signal over HTTP behind an x402-style paywall (scripts/risk-server.mjs), on 127.0.0.1:8891.
+# GET /signal -> 402 payment requirements; one Hedera CryptoTransfer (memo binds the nonce), verified on the mirror node (no
+# facilitator) -> the signed signal + X-PAYMENT-RESPONSE. It holds no key and sends nothing: it only reads the mirror node.
+# Install (user unit):  cp ops/cosign-risk-x402.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now cosign-risk-x402.service
+# Health: curl -s http://127.0.0.1:8891/health ; log: /data/ethglobal-agentic/cosign-loop/x402.log (one line per request and per 5-min check;
+# 3 failed checks in a row exit 1 and Restart=on-failure brings it back).
+[Unit]
+Description=Cosign risk agent: x402-style paid signal endpoint (127.0.0.1:8891)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/data/ethglobal-agentic/cosign
+Environment=COSIGN_LOOP_DIR=/data/ethglobal-agentic/cosign-loop
+Environment=COSIGN_RISK_HOST=127.0.0.1
+Environment=COSIGN_RISK_PORT=8891
+ExecStart=/usr/bin/node scripts/risk-server.mjs
+Restart=on-failure
+RestartSec=30
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0027
+
+[Install]
+WantedBy=default.target
