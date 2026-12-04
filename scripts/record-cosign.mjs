@@ -2,9 +2,12 @@
 // Film the owner's co-sign on a phone-size page (390 x 844 CSS px at 2x = 780 x 1688) for the demo video, from a real proposal record.
 //   node scripts/record-cosign.mjs <proposal id> <out dir>              rehearsal: scrolls, opens the co-sign sheet, presses Back
 //   COSIGN_LIVE=1 node scripts/record-cosign.mjs <id> <out dir> --live  presses "Co-sign now": the owner key signs on Hedera testnet
+//   node scripts/record-cosign.mjs <id> <out dir> --reject              rehearsal of a rejection: opens the Reject sheet, presses Back
+//   COSIGN_LIVE=1 node scripts/record-cosign.mjs <id> <out dir> --reject --live   presses "Reject": the agent deletes the schedule
+//                                                                        (ScheduleDelete) and posts the rejection on the HCS trail
 // Frame-exact capture: every frame is a 2x screenshot with a duration (scroll steps 1/30 s, holds as one long frame), so the take
 // is smooth and identical every time; only the wait for the ledger is real time (one frame every ~0.5 s, cut in the edit).
-// Writes <out>/<id>[-live].mp4 (30 fps, system ffmpeg), <out>/<id>[-live].events.json (seconds into that video per step) and
+// Writes <out>/<id>[-reject][-live].mp4 (30 fps, system ffmpeg), <out>/<id>[-live].events.json (seconds into that video per step) and
 // <out>/<id>[-live]-final-390.png. Own server on 127.0.0.1:8893, own headless browser (never the shared Chrome).
 // Needs playwright: NODE_PATH=/data/motion/node_modules.
 import fs from 'node:fs';
@@ -16,8 +19,9 @@ const { chromium } = require('playwright');
 
 const [id, outDir] = process.argv.slice(2);
 const LIVE = process.argv.includes('--live');
-if (!/^p-[a-z0-9-]{1,40}$/.test(id || '') || !outDir) { console.error('usage: record-cosign.mjs <p-id> <out dir> [--live]'); process.exit(2); }
-if (LIVE && process.env.COSIGN_LIVE !== '1') { console.error('--live needs COSIGN_LIVE=1 (the server refuses approve otherwise)'); process.exit(2); }
+const REJECT = process.argv.includes('--reject');
+if (!/^p-[a-z0-9-]{1,40}$/.test(id || '') || !outDir) { console.error('usage: record-cosign.mjs <p-id> <out dir> [--reject] [--live]'); process.exit(2); }
+if (LIVE && process.env.COSIGN_LIVE !== '1') { console.error('--live needs COSIGN_LIVE=1 (the server refuses approve and reject otherwise)'); process.exit(2); }
 fs.mkdirSync(outDir, { recursive: true });
 const { createServer } = await import('../server.mjs');
 const port = Number(process.env.REC_PORT || 8893);
@@ -29,7 +33,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME || '/
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, reducedMotion: 'no-preference' });
 const page = await ctx.newPage();
 const errs = []; page.on('pageerror', (e) => errs.push(e.message)); page.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
-const base = path.join(outDir, `${id}${LIVE ? '-live' : ''}`);
+const base = path.join(outDir, `${id}${REJECT ? '-reject' : ''}${LIVE ? '-live' : ''}`);
 const framesDir = `${base}-frames`;
 fs.rmSync(framesDir, { recursive: true, force: true }); fs.mkdirSync(framesDir, { recursive: true });
 const frames = []; // { file, dur }
@@ -76,7 +80,24 @@ try {
   mark('numbers'); await glide('#numbers'); await hold(4.5);
   mark('treasury'); await glide('#band', 1.2, 360); await hold(3);
   const approvable = await page.$eval('#actions', (el) => !el.hidden).catch(() => false);
-  if (approvable) {
+  if (REJECT && !approvable) { ok = false; mark('not_awaiting_owner'); }
+  else if (REJECT) {
+    // the owner says no: Reject -> the sheet ("No funds move") -> Reject. The server runs src/agent.mjs reject: ScheduleDelete with
+    // the agent's admin key, then the rejection on the HCS trail. The page shows "Rejected by you" and the trail entry.
+    mark('reject_tap'); await page.click('#btn-reject');
+    await page.waitForSelector('#confirm-reject[open]'); mark('reject_sheet'); await realtime(null, { timeout: 0.4 }); await hold(3.5);
+    if (LIVE) {
+      mark('reject_go'); await page.click('#r-go');
+      const done = await realtime(() => page.evaluate(() => /rejected/i.test(document.getElementById('chip')?.textContent || '')), { every: 0.5, timeout: 180 });
+      if (!done) { ok = false; mark('timeout_waiting_for_ledger'); }
+      const err = await page.$eval('#result', (el) => (el.className.includes('result-bad') ? el.textContent : '')).catch(() => '');
+      if (err) { ok = false; console.error('page says:', err); }
+      mark('rejected'); await realtime(null, { timeout: 0.8 }); await hold(3);
+      mark('trail'); await glide('#h-trail'); await hold(4.5);
+    } else {
+      await page.click('#confirm-reject button[value=back]'); await realtime(null, { timeout: 0.4 }); mark('sheet_closed_rehearsal'); await hold(1.5);
+    }
+  } else if (approvable) {
     mark('approve_tap'); await page.click('#btn-approve');
     await page.waitForSelector('#confirm[open]'); mark('sheet'); await realtime(null, { timeout: 0.4 }); await hold(4);
     if (LIVE) {
@@ -104,7 +125,7 @@ finally {
   if (frames.length) list.push(`file '${path.resolve(frames.at(-1).file)}'`);
   fs.writeFileSync(`${base}.frames.txt`, list.join('\n') + '\n');
   if (frames.length) execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', `${base}.frames.txt`, '-vf', 'fps=30,format=yuv420p', '-c:v', 'libx264', '-crf', '15', '-preset', 'medium', `${base}.mp4`]);
-  fs.writeFileSync(`${base}.events.json`, JSON.stringify({ id, live: LIVE, recorded_at: new Date().toISOString(), frames: frames.length, duration: +clock().toFixed(3), events, page_errors: errs }, null, 2));
+  fs.writeFileSync(`${base}.events.json`, JSON.stringify({ id, live: LIVE, mode: REJECT ? 'reject' : 'approve', recorded_at: new Date().toISOString(), frames: frames.length, duration: +clock().toFixed(3), events, page_errors: errs }, null, 2));
   console.log('video', `${base}.mp4`, 'frames', frames.length, 'page errors', errs.length);
   if (!frames.length || errs.length || !ok) process.exitCode = 1;
 }

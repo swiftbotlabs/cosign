@@ -301,3 +301,6 @@ dialog::backdrop { background: rgba(5, 7, 8, 0.72); }
   h1 { font-size: 38px; }
   dialog { border-radius: 18px; margin: auto; }
 }
+
+.withdrawn { display: grid; gap: 10px; }
+.withdrawn-line::before { background: var(--text-3); }

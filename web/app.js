@@ -444,9 +444,24 @@
     $('refused-line').textContent = r.status === 'refused_by_guard' ? 'The guard refused this; nothing was scheduled.' : 'The guard did not pass this, so it cannot be approved here.';
     $('owner-only').hidden = !(PUBLIC && awaiting);
     $('actions').hidden = !(awaiting && !PUBLIC);
+    // rejected by the owner, or not co-signed in time: the agent deleted the schedule (ScheduleDelete, admin key); nothing moved
+    const gone = ['rejected_by_owner', 'expired', 'withdrawn'].includes(r.status);
+    $('withdrawn').hidden = !gone;
+    if (gone) {
+      const s = r.schedule && typeof r.schedule === 'object' ? r.schedule : {};
+      const sid = typeof s.id === 'string' && HEDERA_ID.test(s.id) ? s.id : null;
+      $('withdrawn-text').textContent = (r.status === 'rejected_by_owner' ? 'You rejected this. ' : 'Not co-signed in time. ')
+        + `The agent deleted ${sid ? 'schedule ' + sid : 'the schedule'} with its admin key; it can never execute and no funds moved.`;
+      const links = $('withdrawn-links');
+      clear(links);
+      const net = networkOf(r);
+      if (sid) links.appendChild(extLink(`https://hashscan.io/${net}/schedule/${sid}`, `Schedule ${sid} on HashScan`));
+      const dtx = s.deleted && typeof s.deleted.tx === 'string' && TX_ID.test(s.deleted.tx) ? s.deleted.tx : null;
+      if (dtx) links.appendChild(extLink(`https://hashscan.io/${net}/transaction/${dtx}`, 'ScheduleDelete on HashScan'));
+    }
     const res = $('result');
     res.hidden = true; res.textContent = ''; res.className = 'result';
-    $('decide').hidden = !(awaiting || refused);
+    $('decide').hidden = !(awaiting || refused || gone);
     document.body.classList.toggle('has-actions', awaiting && !PUBLIC);
   }
 
@@ -548,7 +563,7 @@
     return res.json();
   }
 
-  const STATUS_SHORT = { awaiting_owner: 'waiting', refused_by_guard: 'refused', executed: 'executed', hold: 'hold', not_scheduled: 'not scheduled', expired: 'expired' };
+  const STATUS_SHORT = { awaiting_owner: 'waiting', refused_by_guard: 'refused', executed: 'executed', hold: 'hold', not_scheduled: 'not scheduled', expired: 'expired', rejected_by_owner: 'rejected', withdrawn: 'withdrawn' };
 
   // the agent's on-chain identity (HCS-14 UAID; the HCS-11 profile topic once registered)
   async function loadIdentity() {
