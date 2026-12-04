@@ -186,14 +186,15 @@ export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
  * no key, nothing sent). Catches a missing allowance, a short balance or a revert before the owner is asked to co-sign.
  * Returns { ok, out (human units of proposal.to), out_raw, error }.
  */
-export async function simulateSwap({ treasury, proposal, minOutRaw }) {
+export async function simulateSwap({ treasury, proposal, minOutRaw, fromEvm }) {
   const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC[proposal.from]));
   const deadlineSec = Math.floor(Date.now() / 1000) + 3600;
   const buy = proposal.from === 'HBAR';
   const data = buy ? buyCalldata({ to: proposal.to, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec })
     : sellCalldata({ from: proposal.from, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec });
   try {
-    const r = await ethCall({ from: longZero(treasury), to: longZero(IDS.router), data, gas: 1_500_000, ...(buy ? { value: Number(amountInRaw) } : {}) });
+    // from the treasury (a co-signed schedule runs as the treasury) or from the agent (autonomy tier: the agent sends, the treasury receives)
+    const r = await ethCall({ from: fromEvm || longZero(treasury), to: longZero(IDS.router), data, gas: 1_500_000, ...(buy ? { value: Number(amountInRaw) } : {}) });
     const [results] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], r.result);
     const raw = AbiCoder.defaultAbiCoder().decode(['uint256'], results[0])[0];
     return { ok: raw >= minOutRaw, out_raw: raw.toString(), out: Number(raw) / 10 ** DEC[proposal.to], error: raw >= minOutRaw ? null : 'simulated output below the minimum' };

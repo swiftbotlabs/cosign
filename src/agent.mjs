@@ -8,6 +8,9 @@
 //   allow <sauce>         owner + agent sign a capped SAUCE allowance to the router (needed for sells)
 //   deposit <hbar>        pay HBAR into the treasury from the operating account (a customer payment; nothing leaves the treasury)
 //   resume                owner lifts a pause (after a failed reconciliation)
+//   policy v1|v2          owner switches the policy: owner key signs the new hash, the agent posts it on the trail (live)
+//   grant-tier <hbar>     treasury grants the agent an HBAR allowance for the autonomy tier (both keys sign; 0 revokes) (live)
+//   signals               print the v2 inputs: pool trend/volatility, HBAR/USD, headlines, risk agent signal, allowance, fees (read-only)
 //   status                print state
 // The hourly loop (scripts/loop.mjs) imports doPropose, expireStale and the state helpers from here.
 import dns from 'node:dns';
@@ -23,6 +26,12 @@ import { planOptions, trailSummary, trailType, SWAP_GAS } from './options.mjs';
 import { LIVE, loadKeys, makeClient, submit, buildScheduledSwap, scheduleBuy, cosign, withdraw, trail, estimateBuyGas, approveRouterAllowance, simulateSwap } from './hedera.mjs';
 import { TransferTransaction } from '@hiero-ledger/sdk';
 import { compare, receivedInTx } from './reconcile.mjs';
+import { fileURLToPath } from 'node:url';
+import { readSignals, signalsCompact } from './signals.mjs';
+import { planOptionsV2, differsFromBand, overrideBody } from './judgment.mjs';
+import { buyGasLimit } from './fees.mjs';
+import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant } from './autonomy.mjs';
+import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR } from './risk.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 // COSIGN_DATA_DIR: keep a rehearsal's state and records apart from the real ones (default: data/ in the repo)
@@ -30,9 +39,20 @@ const DATA = process.env.COSIGN_DATA_DIR ? pathToFileURL(path.resolve(process.en
 const PROPS = new URL('proposals/', DATA);
 fs.mkdirSync(PROPS, { recursive: true });
 const STATE = new URL('state.json', DATA);
-const policy = JSON.parse(fs.readFileSync(new URL('policy.json', ROOT)));
-const policy_hash = policyHash(policy);
 export const readState = () => (fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE)) : { history: [], paused: null });
+// The policy in force: policy.json (v1) unless the owner switched to v2 (`policy v2`, which posts the owner-signed hash on the trail and
+// records policy_file in state.json). COSIGN_POLICY overrides it for dry runs only.
+export const POLICY_FILES = ['policy.json', 'policy-v2.json'];
+const policyFile = (() => {
+  const f = process.env.COSIGN_POLICY || readState().policy_file || 'policy.json';
+  if (!POLICY_FILES.includes(f)) throw new Error(`unknown policy file ${String(f).slice(0, 40)}`);
+  if (process.env.COSIGN_POLICY && process.env.COSIGN_POLICY !== (readState().policy_file || 'policy.json') && process.env.COSIGN_LIVE === '1')
+    throw new Error('COSIGN_POLICY differs from the policy on the trail: switch with `policy v2` (live), or run dry');
+  return f;
+})();
+const policy = JSON.parse(fs.readFileSync(new URL(policyFile, ROOT)));
+const policy_hash = policyHash(policy);
+export const policyInForce = () => ({ file: policyFile, policy, hash: policy_hash });
 export const writeState = (s) => fs.writeFileSync(STATE, JSON.stringify(s, null, 2));
 export const recFile = (id) => { if (!/^p-[a-z0-9-]{1,40}$/.test(id)) throw new Error('bad id'); return new URL(`${id}.json`, PROPS); };
 export const save = (rec) => fs.writeFileSync(recFile(rec.id), JSON.stringify(rec, null, 2));
@@ -98,6 +118,7 @@ async function setup(client) {
  * balance); a passing swap is then recorded and posted as a proposal that was not scheduled. opts.by: 'loop' | undefined (CLI).
  */
 export async function doPropose(client, opts = {}) {
+  if (policy.version === 2) return doProposeV2(client, opts);
   const s = readState();
   if (s.paused) throw new Error(`agent is paused since ${s.paused.at}: ${s.paused.reason}. Owner must run "resume".`);
   const treasuryId = s.treasury || '0.0.9999999';
@@ -151,6 +172,188 @@ export async function doPropose(client, opts = {}) {
     log('scheduled', sch.scheduleId, rec.schedule.hashscan, '-> waiting for the owner');
   }
   save(rec); return rec;
+}
+
+// ---------------- policy v2: signals, judgment, fee rule, autonomy tier, paid risk signal ----------------
+
+const RISK_FILE = new URL('risk.json', DATA);
+/** The risk agent's public coordinates (written by scripts/risk-agent.mjs create; no secrets in it). */
+export function readRiskCfg() {
+  try {
+    const r = JSON.parse(fs.readFileSync(RISK_FILE, 'utf8'));
+    return /^0\.0\.\d+$/.test(r.account) && /^0\.0\.\d+$/.test(r.topic) && /^0[23][0-9a-f]{64}$/.test(r.public_key) ? r : null;
+  } catch { return null; }
+}
+
+/** COSIGN_MODEL=offline under v2: the plain band rule itself (dry runs only), so the pipeline can be rehearsed without a model key. */
+function offlineProposalV2(plan) {
+  const b = plan.band_rule || {}; const o = b.option_id ? plan.options.find((x) => x.id === b.option_id) : null;
+  const base = { policy_rules_cited: ['R9', 'R10'], max_slippage: 0.01, policy_hash, signals_used: ['band', 'fees'] };
+  const model = 'offline stand-in (band rule, no model)';
+  if (!o) return { model, proposal: { ...base, action: 'hold', from: 'HBAR', to: 'HBAR', amount: 0, expected_out: 0, max_slippage: 0, option_id: null, decision: plan.in_band ? 'hold' : 'hold_out_of_band', reasons: [`Band rule: ${b.why || 'hold'}.`] } };
+  return { model, proposal: { ...base, action: 'swap', from: o.from, to: o.to, amount: o.amount, expected_out: o.expected_out, option_id: o.id, decision: o.kind, reasons: [`Band rule: SAUCE is ${plan.share_now_pct}%; option ${o.id} moves it to ${o.sauce_share_after_pct}%.`] } };
+}
+
+/** Everything the v2 decision reads, read-only. Exported for `signals` (print) and tests of the live shape. */
+export async function readV2Inputs({ agentId, treasuryId, market }) {
+  const [signals, risk, allowance, gasPrice, est] = await Promise.all([
+    readSignals({ cacheDir: path.join(fileURLToPath(DATA), 'cache') }),
+    readRiskSignal(readRiskCfg()),
+    treasuryId ? readAllowance({ treasury: treasuryId, agent: agentId }).catch(() => null) : null,
+    gasPriceTinybar(),
+    estimateBuyGas({ fromEvm: keys.agentEvm, proposal: { from: 'HBAR', to: 'SAUCE', amount: 1 }, minOutRaw: 1n }),
+  ]);
+  const fee_inputs = { gas_price_tinybar: gasPrice, hbar_usd: market.hbar_usd, buy_gas_limit: buyGasLimit(est.estimate, policy.fees), gas_estimate: est.estimate };
+  return { signals, risk, allowance, fee_inputs };
+}
+
+async function doProposeV2(client, opts = {}) {
+  const s = readState();
+  if (s.paused) throw new Error(`agent is paused since ${s.paused.at}: ${s.paused.reason}. Owner must run "resume".`);
+  const treasuryId = s.treasury || '0.0.9999999';
+  const agentId = client.operatorAccountId.toString();
+  const market = await snapshot();
+  // rehearsal only: COSIGN_REHEARSE_TREASURY="<hbar>,<sauce>" and COSIGN_REHEARSE_ALLOWANCE=<hbar> stand in for the ledger (refused live)
+  const fakeT = process.env.COSIGN_REHEARSE_TREASURY, fakeA = process.env.COSIGN_REHEARSE_ALLOWANCE;
+  if ((fakeT || fakeA) && LIVE) throw new Error('COSIGN_REHEARSE_* are for dry runs only');
+  const bal = fakeT ? (([h, x]) => ({ hbar: Number(h), sauce: Number(x) }))(fakeT.split(','))
+    : s.treasury ? await treasuryBalances(s.treasury) : { hbar: Number(process.env.TREASURY_HBAR || 6), sauce: Number(process.env.TREASURY_SAUCE || 0) };
+  const sv = bal.sauce / market.sauce_per_hbar;
+  const treasury = { ...bal, value_in_hbar: +(bal.hbar + sv).toFixed(6), sauce_share_pct: +((sv / (bal.hbar + sv)) * 100).toFixed(2), ...(fakeT ? { rehearsal: true } : {}) };
+  const history = s.history.filter((h) => h.at > Date.now() - 24 * 3600e3);
+  const inputs = opts.inputs || await readV2Inputs({ agentId, treasuryId: s.treasury, market });
+  const { signals, risk, fee_inputs } = inputs;
+  const allowance = fakeA ? { granted_hbar: Number(fakeA), remaining_hbar: Number(fakeA), rehearsal: true } : inputs.allowance;
+  const ctx = { policy, policy_hash, treasury: bal, sauce_per_hbar: market.sauce_per_hbar, history, quoteFn: quote, signals, risk, allowance, fee_inputs };
+  const plan = await planOptionsV2(ctx);
+  log('signals', JSON.stringify(signalsCompact(signals, risk)), 'allowance', JSON.stringify(allowance));
+  log('options', plan.in_band ? 'in band' : plan.direction, JSON.stringify(plan.options.map((o) => [o.id, o.amount, o.route, o.fee_share_pct, o.precheck])), 'band rule', JSON.stringify(plan.band_rule));
+  if (process.env.COSIGN_MODEL === 'offline' && LIVE) throw new Error('COSIGN_MODEL=offline is for dry runs only');
+  const { proposal, model } = opts.decide ? await opts.decide({ plan, signals, risk })
+    : process.env.COSIGN_MODEL === 'offline' ? offlineProposalV2(plan)
+    : await propose({ policy, policy_hash, market, treasury, plan, signals, risk, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
+  let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
+  const pairs = [['HBAR', 'SAUCE'], ['SAUCE', 'HBAR']];
+  const okShape = proposal && proposal.action === 'swap' && pairs.some(([a, b]) => proposal.from === a && proposal.to === b) && typeof proposal.amount === 'number' && proposal.amount > 0 && proposal.amount <= 100000;
+  if (okShape) { const l = await quote(proposal.from, proposal.to, proposal.amount); q = { out: l.out, hbar_value_of_in: proposal.from === 'HBAR' ? proposal.amount : l.out, out_raw: l.out_raw.toString() }; }
+  const guard = checkProposal(proposal, { ...ctx, quote: q, treasury_hbar: bal.hbar, treasury_sauce: bal.sauce });
+  const swap = guard.ok && proposal.action === 'swap';
+  if (swap && !okShape) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'pair or amount not supported' });
+  if (guard.ok && proposal.action === 'swap' && proposal.from === 'SAUCE' && !s.allowance_sauce) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'no router allowance for SAUCE yet (owner runs allow)' });
+  let simulation = null, blocked = null;
+  if (guard.ok && proposal.action === 'swap' && s.treasury) {
+    const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+    // the exact swap, read-only, from the account that will send it: the agent (autonomous) or the treasury (co-signed schedule)
+    simulation = await simulateSwap({ treasury: s.treasury, proposal, minOutRaw, fromEvm: guard.route === 'autonomous' ? keys.agentEvm : undefined });
+    log('simulation', guard.route, JSON.stringify(simulation));
+    if (!simulation.ok) guard.ok = false, guard.violations.push({ rule: 'SIM', msg: `simulated swap failed: ${simulation.error}` });
+  }
+  if (guard.ok && proposal.action === 'swap') {
+    if (guard.route === 'cosign' && opts.noSchedule) blocked = String(opts.noSchedule).slice(0, 80);
+    if (guard.route === 'autonomous' && LIVE) {
+      const a = await getJson(`${MIRROR}/api/v1/accounts/${agentId}`);
+      const need = proposal.amount + (fee_inputs.buy_gas_limit * fee_inputs.gas_price_tinybar) / 1e8 + 0.5;
+      if (a.balance.balance / 1e8 < need) blocked = `agent balance ${(a.balance.balance / 1e8).toFixed(3)} HBAR < ${need.toFixed(3)} needed to front the swap`;
+    }
+  }
+  const override = differsFromBand(proposal, plan);
+  const b = plan.band_rule || {};
+  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked,
+    status: !guard.ok ? 'refused_by_guard' : proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : guard.route === 'autonomous' ? 'autonomous_pending' : 'awaiting_owner',
+    model, market, treasury, options: plan, signals, risk, allowance, fee_inputs,
+    policy: { name: policy.name, file: policyFile, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target, autonomy: policy.autonomy },
+    proposal, chosen_option: proposal?.option_id ?? null, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard,
+    v2: { sig: signalsCompact(signals, risk), band_rule: b.action === 'swap' ? `${b.amount} ${b.from}->${b.to}` : 'hold', override },
+    schedule: null, autonomous: null, risk_payment: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
+  save(rec); log('decision', rec.id, rec.status, guard.route || '-', JSON.stringify(guard.violations), override ? `OVERRIDE (band rule: ${rec.v2.band_rule})` : 'same as band rule');
+  if (!LIVE) {
+    if (guard.ok && proposal.action === 'swap' && !blocked) {
+      if (guard.route === 'autonomous') {
+        const { tx, amountInRaw } = await buildAutonomousBuy({ client, agentKey: keys.agent, treasury: treasuryId, proposal, liveQuoteRaw: q.out_raw, gas: fee_inputs.buy_gas_limit });
+        const rb = await buildReimburse({ client, agentKey: keys.agent, treasury: treasuryId, agent: agentId, amountInRaw, memo: `Cosign ${rec.id}: repay` });
+        log('dry: autonomous swap + approved reimbursement built offline,', tx.toBytes().length, '+', rb.toBytes().length, 'bytes; nothing sent');
+      } else { const { tx } = await buildScheduledSwap({ client, agentKey: keys.agent, treasury: treasuryId, proposal, liveQuoteRaw: q.out_raw }); log('dry: schedule built offline,', tx.toBytes().length, 'bytes; nothing sent'); }
+    }
+    return rec;
+  }
+  // pay the risk agent for the signal this decision used (once per signal), before the decision cites it
+  if (risk?.ok && !(s.risk_paid || []).includes(`${risk.topic}#${risk.seq}`)) {
+    try {
+      const memo = riskPaymentMemo(risk.topic, risk.seq);
+      const t = await submit(new TransferTransaction().addHbarTransfer(agentId, new Hbar(-RISK_PRICE_HBAR)).addHbarTransfer(risk.account, new Hbar(RISK_PRICE_HBAR)).setTransactionMemo(memo), client, 'risk payment');
+      rec.risk_payment = { tx: t.txId, hbar: RISK_PRICE_HBAR, memo, signal: `${risk.topic}#${risk.seq}` };
+      s.risk_paid = [...(s.risk_paid || []), `${risk.topic}#${risk.seq}`].slice(-500); writeState(s);
+      rec.v2.paid = t.txId;
+    } catch (e) { log('risk payment failed (decision goes on):', e.message); }
+  }
+  save(rec);
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: trailType(rec), body: trailSummary(rec) }));
+  if (override) rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'override', body: overrideBody(rec) }));
+  save(rec);
+  if (!(guard.ok && proposal.action === 'swap' && !blocked)) return rec;
+  if (guard.route === 'autonomous') return runAutonomous(client, rec, { q, agentId });
+  const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+  const gas = proposal.from === 'HBAR' ? fee_inputs.buy_gas_limit : SWAP_GAS.sell;
+  const sch = await scheduleBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal, liveQuoteRaw: q.out_raw, gas, memo: `Cosign ${rec.id}: ${proposal.amount} ${proposal.from} -> ${proposal.to}` });
+  rec.schedule = { id: sch.scheduleId, scheduled_tx: sch.scheduledTxId, tx: sch.tx, min_out_raw: sch.minOutRaw, gas, hashscan: hashscan('schedule', sch.scheduleId) };
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'scheduled', body: { id: rec.id, schedule: sch.scheduleId, signed_by: 'agent (1 of 2)' } }));
+  log('scheduled', sch.scheduleId, rec.schedule.hashscan, minOutRaw.toString(), '-> waiting for the owner');
+  save(rec); return rec;
+}
+
+/**
+ * An autonomous move (R11): the agent's own swap pays the SAUCE to the treasury; only if it succeeded, the agent pays itself back from the
+ * treasury's allowance (approved transfer). Then the result is reconciled against the ledger and posted, like a co-signed move.
+ */
+async function runAutonomous(client, rec, { q, agentId }) {
+  const s = readState(); const p = rec.proposal;
+  const { tx, amountInRaw, minOutRaw } = await buildAutonomousBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal: { ...p, memo: `Cosign ${rec.id}: autonomous buy for the treasury` }, liveQuoteRaw: q.out_raw, gas: rec.fee_inputs.buy_gas_limit });
+  const fail = async (step, err) => {
+    rec.status = 'autonomous_failed'; rec.autonomous = { ...(rec.autonomous || {}), failed: step, error: String(err).slice(0, 160) };
+    rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id: rec.id, ok: false, step, error: String(err).slice(0, 120), swap_tx: rec.autonomous?.swap_tx ?? null } }));
+    save(rec); log(rec.id, 'autonomous move failed at', step, String(err).slice(0, 120)); return rec;
+  };
+  let sw;
+  try { sw = await submit(tx, client, 'autonomous swap'); } catch (e) { return fail('swap', e.message); }
+  rec.autonomous = { swap_tx: sw.txId, amount_in_raw: amountInRaw.toString(), min_out_raw: minOutRaw.toString(), gas: rec.fee_inputs.buy_gas_limit };
+  save(rec);
+  const got = await receivedInTx({ scheduledTxId: sw.txId, token: 'SAUCE' });
+  if (got.result !== 'SUCCESS') return fail('swap', `swap ${got.result}`);
+  Object.assign(rec.autonomous, { executed_at: got.executed_at, consensus: got.consensus, actual_out: got.received, gas_used: got.gas_used });
+  let rb;
+  try {
+    rb = await submit(await buildReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw, memo: `Cosign ${rec.id}: repay ${sw.txId}` }), client, 'approved reimbursement');
+  } catch (e) {
+    // the SAUCE is in the treasury already: the move counts for R3/R5; the agent paid for it itself
+    s.history.push({ at: Date.now(), hbar_value: p.amount, id: rec.id, route: 'autonomous' }); writeState(s);
+    return fail('reimburse', `${e.message} (the agent paid for the treasury's SAUCE itself)`);
+  }
+  rec.autonomous.reimburse_tx = rb.txId;
+  const left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
+  rec.autonomous.allowance_left_hbar = left?.remaining_hbar ?? null;
+  const c = compare({ expected: p.expected_out, minimum: Number(minOutRaw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
+  rec.status = 'executed_autonomous';
+  rec.autonomous.reconciliation = { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason };
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id: rec.id, ok: true, amount: p.amount, from: p.from, to: p.to, out: got.received, recipient: s.treasury, swap_tx: sw.txId, reimburse_tx: rb.txId, signed_by: 'agent only (R11 tier)', allowance_left: rec.autonomous.allowance_left_hbar } }));
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id: rec.id, result: 'SUCCESS', expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok } }));
+  s.history.push({ at: Date.now(), hbar_value: p.amount, id: rec.id, route: 'autonomous' });
+  if (!c.ok) { s.paused = { at: new Date().toISOString(), reason: c.reason, id: rec.id }; rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'pause', body: { id: rec.id, reason: c.reason } })); }
+  writeState(s); save(rec); log(rec.id, 'executed autonomously', JSON.stringify(rec.autonomous));
+  return rec;
+}
+
+/** The owner switches the policy: the owner key signs the new policy hash, the agent posts it on the trail, then state records it. */
+async function switchPolicy(client, which) {
+  const file = which === 'v2' ? 'policy-v2.json' : which === 'v1' ? 'policy.json' : null;
+  if (!file) throw new Error('usage: policy v1|v2');
+  const s = readState(); if (!s.topic) throw new Error('not set up');
+  const np = JSON.parse(fs.readFileSync(new URL(file, ROOT))); const nh = policyHash(np);
+  if (!keys.owner) throw new Error('the owner key signs a policy change');
+  const owner_sig = Buffer.from(await keys.owner.sign(Buffer.from(nh, 'hex'))).toString('hex');
+  const body = { treasury: s.treasury, threshold: '2of2', policy_hash: nh, policy: np.name, policy_file: file, rules: np.rules.map((r) => r.id), replaces: policyHash(JSON.parse(fs.readFileSync(new URL(s.policy_file || 'policy.json', ROOT)))), owner_sig, signed_by: 'owner key signs the policy hash' };
+  if (!LIVE) { log('dry: would post policy', file, nh.slice(0, 16), Buffer.byteLength(JSON.stringify(body)), 'bytes'); return; }
+  const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'policy', body });
+  s.policy_file = file; writeState(s); log('policy in force:', file, nh.slice(0, 16), 'trail seq', m.seq);
 }
 
 async function approve(client, id) {
@@ -256,6 +459,23 @@ async function main() {
       s.allowance_sauce = amt; writeState(s);
       await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'allowance', body: { token: 'SAUCE', spender: '0.0.1414040 (SaucerSwap V2 router)', amount: amt, signed_by: 'agent + owner' } });
       log('router allowance', amt, 'SAUCE', r.txId);
+    }
+    else if (cmd === 'policy') await switchPolicy(client, arg);
+    else if (cmd === 'grant-tier') {
+      // the treasury (2-of-2) grants the agent an HBAR allowance for the autonomy tier: both keys sign; 0 revokes it
+      const s = readState(); const amt = Number(arg); const cap = JSON.parse(fs.readFileSync(new URL('policy-v2.json', ROOT))).autonomy.max_allowance_hbar;
+      if (!s.treasury || !(amt >= 0 && amt <= cap)) throw new Error(`usage: grant-tier <HBAR 0-${cap}> after setup`);
+      const agentId = client.operatorAccountId.toString();
+      const tx = await buildAllowanceGrant({ client, agentKey: keys.agent, ownerKey: keys.owner, treasury: s.treasury, spender: agentId, hbar: amt, maxHbar: cap });
+      if (!LIVE) { log('dry: allowance grant built and signed by both keys offline,', tx.toBytes().length, 'bytes; nothing sent'); return; }
+      const r = await submit(tx, client, 'tier allowance');
+      s.tier_allowance_hbar = amt; writeState(s);
+      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'allowance', body: { token: 'HBAR', owner: s.treasury, spender: `${agentId} (the agent)`, amount: amt, cap: cap, purpose: 'autonomy tier R11', signed_by: 'agent + owner (2 of 2)', tx: r.txId } });
+      log('tier allowance', amt, 'HBAR', r.txId, 'trail seq', m.seq);
+    }
+    else if (cmd === 'signals') {
+      const s = readState(); const market = await snapshot();
+      console.log(JSON.stringify({ policy: policyFile, market, ...(await readV2Inputs({ agentId: client.operatorAccountId.toString(), treasuryId: s.treasury, market })) }, null, 2));
     }
     else if (cmd === 'deposit') {
       // the business pays money into its treasury (here: from the operating account A). Anyone can pay in; only both keys pay out.

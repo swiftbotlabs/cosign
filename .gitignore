@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 .env
 *.log
 spike/run-*.json
@@ -9,3 +9,4 @@ RUNBOOK-final.md
 STATUS-round2.md
 STATUS-round3.md
 round3-entry-diff.md
+STATUS-round4.md
