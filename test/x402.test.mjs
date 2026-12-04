@@ -57,7 +57,7 @@ async function serve(gate) {
 async function setup(opts = {}) {
   const mirror = makeMirror(); await mirror.addSignal(41, opts.signal);
   const store = opts.store || memStore();
-  const gate = createGate({ cfg: opts.cfg || CFG, mirror: mirror.api, store, resource: 'http://127.0.0.1/signal', ...(opts.gate || {}) });
+  const gate = createGate({ cfg: opts.cfg || CFG, mirror: mirror.api, store, resource: 'http://127.0.0.1/signal', maxPendingPerIp: 100, newestCacheMs: 0, ...(opts.gate || {}) });
   const url = await serve(gate);
   return { mirror, store, gate, url };
 }
@@ -87,7 +87,7 @@ test('valid payment -> 200 with the signed signal and an X-PAYMENT-RESPONSE rece
   const { url, mirror, store } = await setup();
   const a = await challenge(url);
   const tx = mirror.plantPayment({ memo: a.extra.memo });
-  const hdr = encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT });
+  const hdr = encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token });
   const ok = await getJ(url, { 'X-PAYMENT': hdr });
   assert.equal(ok.status, 200);
   assert.equal(ok.body.seq, 41); assert.equal(ok.body.topic, CFG.topic); assert.equal(ok.body.signal.regime, 'calm'); assert.match(ok.body.signal.sig, /^[0-9a-f]{128}$/);
@@ -99,7 +99,7 @@ test('valid payment -> 200 with the signed signal and an X-PAYMENT-RESPONSE rece
   assert.equal(rp.status, 402); assert.match(rp.body.error, /already used/);
   // replay: the same transaction presented against a new nonce
   const b = await challenge(url);
-  const rp2 = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: b.extra.nonce, payer: AGENT }) });
+  const rp2 = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: b.extra.nonce, payer: AGENT, claimToken: b.extra.claim_token }) });
   assert.equal(rp2.status, 402); assert.match(rp2.body.error, /already used/);
 });
 
@@ -109,11 +109,11 @@ test('positive control: with the replay store switched off the replay is served;
     const { url, mirror } = await setup({ store });
     const a = await challenge(url);
     const tx = mirror.plantPayment({ memo: a.extra.memo });
-    assert.equal((await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT }) })).status, 200);
+    assert.equal((await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token }) })).status, 200);
     // same transaction, new nonce: the memo no longer matches, so to isolate the store, plant the second memo on a copy of the same id
     const b = await challenge(url);
     const t = mirror.txs.get(mirrorId(tx)); t.transactions[0].memo_base64 = b64(b.extra.memo); t.transactions[0].consensus_timestamp = `${Math.floor(Date.now() / 1000)}.000000009`;
-    const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: b.extra.nonce, payer: AGENT }) });
+    const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: b.extra.nonce, payer: AGENT, claimToken: b.extra.claim_token }) });
     assert.equal(r.status, want, `store ${store === noStore ? 'off' : 'on'}`);
   }
 });
@@ -136,15 +136,15 @@ test('wrong amount, wrong payee, wrong memo, failed or approved transfer, wrong 
   for (const [name, plant, why] of cases) {
     const a = await challenge(url);
     const tx = mirror.plantPayment(plant(a));
-    const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT }) });
+    const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token }) });
     assert.equal(r.status, 402, name); assert.match(r.body.error, why, name);
     assert.ok(!store.has(tx), `${name}: not marked used`);
   }
   // payer named in X-PAYMENT is not the account that sent the transaction
   const a = await challenge(url);
   const tx = mirror.plantPayment({ memo: a.extra.memo, payer: '0.0.4242' });
-  assert.equal(decodePayment(encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT })), null, 'header naming another payer is malformed');
-  const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT }) });
+  assert.equal(decodePayment(encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token })), null, 'header naming another payer is malformed');
+  const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token }) });
   assert.equal(r.status, 402); assert.match(r.body.error, /malformed/);
   // checkPayment itself: debit and credit from the same account (payee paying itself)
   assert.equal(checkPayment({ transactions: [] }, {}).ok, false);
@@ -154,7 +154,7 @@ test('unknown nonce, malformed header, payment not on the mirror yet (retryable,
   const { url, mirror } = await setup();
   const a = await challenge(url);
   const tx = mirror.plantPayment({ memo: a.extra.memo });
-  const unknown = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: 'a'.repeat(32), payer: AGENT }) });
+  const unknown = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: 'a'.repeat(32), payer: AGENT, claimToken: a.extra.claim_token }) });
   assert.equal(unknown.status, 402); assert.match(unknown.body.error, /unknown or expired nonce/);
   for (const bad of ['%%%', b64('{"x402Version":1}'), b64('not json'), 'A'.repeat(3000)]) {
     const r = await getJ(url, { 'X-PAYMENT': bad }); assert.equal(r.status, 402); assert.match(r.body.error, /malformed/);
@@ -162,7 +162,7 @@ test('unknown nonce, malformed header, payment not on the mirror yet (retryable,
   // not indexed yet: 402 retryable, nonce kept; once it appears the same header is served
   const b = await challenge(url);
   const later = `${AGENT}@${Math.floor(Date.now() / 1000)}.000000777`;
-  const hdr = encodePayment({ transactionId: later, nonce: b.extra.nonce, payer: AGENT });
+  const hdr = encodePayment({ transactionId: later, nonce: b.extra.nonce, payer: AGENT, claimToken: b.extra.claim_token });
   const pend = await getJ(url, { 'X-PAYMENT': hdr });
   assert.equal(pend.status, 402); assert.equal(pend.body.retryable, true);
   const t = mirror.plantPayment({ memo: b.extra.memo });
@@ -193,7 +193,7 @@ function payer(mirror) {
 test('client: 402 -> one payment -> X-PAYMENT -> verified signal; the payment memo binds the nonce', async () => {
   const { url, mirror, store } = await setup();
   const p = payer(mirror);
-  const r = await fetchSignalX402({ url, cfg: CFG, pay: p.pay, payer: AGENT, onLedger: async (seq) => seq === 41, waitMs: 10 });
+  const r = await fetchSignalX402({ url, cfg: CFG, pay: p.pay, payer: AGENT, onLedger: async (seq) => seq === 41, beforePay: async (seq) => ({ ok: seq === 41 }), waitMs: 10 });
   assert.equal(r.ok, true, r.why);
   assert.equal(r.regime, 'calm'); assert.equal(r.seq, 41); assert.equal(r.topic, CFG.topic);
   assert.equal(p.calls.length, 1); assert.equal(p.calls[0].payTo, CFG.account); assert.equal(p.calls[0].amountTinybar, PRICE_TINYBAR);
@@ -235,7 +235,7 @@ test('client refuses to pay: another payee, a higher price, a memo that does not
 test('client: a delivered signal that is not the one paid for (bad signature) is refused even after paying', async () => {
   const { url, mirror } = await setup();
   const p = payer(mirror);
-  const r = await fetchSignalX402({ url, cfg: { ...CFG, public_key: PrivateKey.generateECDSA().publicKey.toStringRaw() }, pay: p.pay, payer: AGENT, waitMs: 10 });
+  const r = await fetchSignalX402({ url, cfg: { ...CFG, public_key: PrivateKey.generateECDSA().publicKey.toStringRaw() }, pay: p.pay, payer: AGENT, beforePay: async () => ({ ok: true }), waitMs: 10 });
   // the server checks against its own config (the real key) and serves; the client checks against the key it registered
   assert.equal(r.ok, false); assert.match(r.why, /does not verify/); assert.ok(r.paid?.tx, 'the payment is reported so the caller can record it');
 });
@@ -257,4 +257,72 @@ test('the agent\'s x402 payment transaction: agent -> risk agent, exactly the pr
     assert.throws(() => buildX402Transfer({ client: c, payer: AGENT, payTo: AGENT, amountTinybar: PRICE_TINYBAR, memo }), /payer or payTo/);
     await assert.rejects(submit(tx, c, 'planted x402 payment'), /send guard/);
   } finally { c.close(); }
+});
+
+// ---- review fixes (each with the attack shown to work when the guard is bypassed)
+test('front-running: someone who reads the payment (memo, tx id) on the mirror node cannot claim it without the off-chain claim token', async () => {
+  const { url, mirror } = await setup();
+  const a = await challenge(url);
+  assert.match(a.extra.claim_token, /^[0-9a-f]{32}$/);
+  assert.ok(!a.extra.memo.includes(a.extra.claim_token), 'the claim token never goes on chain');
+  const tx = mirror.plantPayment({ memo: a.extra.memo });
+  const stolen = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: 'd'.repeat(32) }) });
+  assert.equal(stolen.status, 402); assert.match(stolen.body.error, /claim token/);
+  assert.equal(decodePayment(encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT })), null, 'no token: malformed');
+  // the real payer still gets it; control: with the token leaked, the same request would have been served
+  assert.equal((await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token }) })).status, 200);
+});
+
+test('a payment that reached consensus before expiry can be claimed in the grace window, not after it', async () => {
+  let t = Date.now();
+  const { url, mirror } = await setup({ gate: { now: () => t } });
+  for (const [late, want] of [[60, 200], [400, 402]]) {
+    const a = await challenge(url);
+    const tx = mirror.plantPayment({ memo: a.extra.memo, atSec: a.extra.expires_at - 1 });
+    t = (a.extra.expires_at + late) * 1000; // claimed `late` seconds after expires_at
+    const r = await getJ(url, { 'X-PAYMENT': encodePayment({ transactionId: tx, nonce: a.extra.nonce, payer: AGENT, claimToken: a.extra.claim_token }) });
+    assert.equal(r.status, want, `claimed ${late} s after expiry`);
+  }
+});
+
+test('limits: open payment requests per client, LRU buckets (no global reset), IPv6 per /64, the newest signal cached', async () => {
+  const mirror = makeMirror(); await mirror.addSignal(41);
+  let reads = 0; const api = { ...mirror.api, newestSignal: async () => { reads++; return mirror.api.newestSignal(); } };
+  const gate = createGate({ cfg: CFG, mirror: api, store: memStore(), resource: 'r', maxPendingPerIp: 2, maxBuckets: 3, ratePerMin: 2 });
+  const h = (ip) => gate.handle({ method: 'GET', path: '/signal', ip });
+  assert.deepEqual([(await h('1.1.1.1')).status, (await h('1.1.1.1')).status], [402, 402]);
+  assert.equal((await h('1.1.1.1')).status, 429, 'rate or pending cap');
+  assert.equal(reads, 1, 'newest signal read once for several 402s');
+  const g2 = createGate({ cfg: CFG, mirror: api, store: memStore(), resource: 'r', maxPendingPerIp: 2, ratePerMin: 100 });
+  for (let i = 0; i < 2; i++) assert.equal((await g2.handle({ method: 'GET', path: '/signal', ip: '2.2.2.2' })).status, 402);
+  const capped = await g2.handle({ method: 'GET', path: '/signal', ip: '2.2.2.2' });
+  assert.equal(capped.status, 429); assert.match(capped.body.error, /open payment requests per client/);
+  assert.equal((await g2.handle({ method: 'GET', path: '/signal', ip: '3.3.3.3' })).status, 402, 'another client is not blocked');
+  // the limited client stays limited while fewer than maxBuckets others arrive (the old code cleared every bucket)
+  assert.equal((await h('4.4.4.4')).status, 402);
+  assert.equal((await h('1.1.1.1')).status, 429);
+  // IPv6: two addresses in one /64 share a bucket
+  const g3 = createGate({ cfg: CFG, mirror: api, store: memStore(), resource: 'r', ratePerMin: 1, maxPendingPerIp: 100 });
+  assert.equal((await g3.handle({ method: 'GET', path: '/signal', ip: '2001:db8:1:2::1' })).status, 402);
+  assert.equal((await g3.handle({ method: 'GET', path: '/signal', ip: '2001:db8:1:2::ffff' })).status, 429);
+  assert.equal((await g3.handle({ method: 'GET', path: '/signal', ip: '2001:db8:1:3::1' })).status, 402);
+});
+
+test('client: a server selling a signal that is not the newest verified one on the topic is not paid; no check, no payment', async () => {
+  const { url, mirror } = await setup();
+  const p = payer(mirror);
+  const r = await fetchSignalX402({ url, cfg: CFG, pay: p.pay, payer: AGENT, beforePay: async (seq) => ({ ok: false, why: `newest is #${seq + 1}` }) });
+  assert.equal(r.ok, false); assert.match(r.why, /not paid: newest is #42/); assert.equal(p.calls.length, 0);
+  const r2 = await fetchSignalX402({ url, cfg: CFG, pay: p.pay, payer: AGENT });
+  assert.equal(r2.ok, false); assert.match(r2.why, /no pre-payment check/); assert.equal(p.calls.length, 0);
+  // control: the same server with a passing check is paid once
+  const r3 = await fetchSignalX402({ url, cfg: CFG, pay: p.pay, payer: AGENT, beforePay: async () => ({ ok: true }), waitMs: 10 });
+  assert.equal(r3.ok, true); assert.equal(p.calls.length, 1);
+});
+
+test('client: an oversized answer is refused while streaming; redirects are not followed', async () => {
+  let opts = null;
+  const big = async (u, o) => { opts = o; return new Response('x'.repeat(200 * 1024), { status: 402 }); };
+  const r = await fetchSignalX402({ url: 'http://x/signal', cfg: CFG, pay: null, payer: AGENT, fetchFn: big });
+  assert.equal(r.ok, false); assert.match(r.why, /too large/); assert.equal(opts.redirect, 'error');
 });

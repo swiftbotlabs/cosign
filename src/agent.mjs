@@ -221,16 +221,25 @@ async function readRiskX402({ client, agentId, pay }) {
     }
     return txId;
   } : null;
-  const onLedger = async (seq, body) => {
-    const m = await getJson(`${MIRROR}/api/v1/topics/${cfg.topic}/messages/${Number(seq)}`, undefined, 3).catch(() => null);
-    const c = checkSignalMsg(m, cfg, Date.now(), RISK_VALID_MIN + 10);
-    return c.ok && c.body.sig === body?.sig;
+  const topicMsg = async (seq) => checkSignalMsg(await getJson(`${MIRROR}/api/v1/topics/${cfg.topic}/messages/${Number(seq)}`, undefined, 3).catch(() => null), cfg, Date.now(), RISK_VALID_MIN + 10);
+  const onLedger = async (seq, body) => { const c = await topicMsg(seq); return c.ok && c.body.sig === body?.sig; };
+  // before paying: the signal the server names is the newest verified, fresh signal on the risk topic (the same check the topic path uses)
+  const beforePay = async (seq) => {
+    const t = await readRiskSignal(cfg);
+    if (!t.ok) return { ok: false, why: t.why };
+    return t.seq === seq ? { ok: true } : { ok: false, why: `server sells #${seq}, the newest verified signal is #${t.seq}` };
   };
-  const r = await fetchSignalX402({ url, cfg, pay: payFn, payer: agentId, alreadyPaid: (k) => (readState().risk_paid || []).includes(k), onLedger, log });
+  const r = await fetchSignalX402({ url, cfg, pay: payFn, payer: agentId, alreadyPaid: (k) => (readState().risk_paid || []).includes(k), onLedger, beforePay, log });
   if (r.ok) { log('x402: signal', r.x402.topicSeq, 'paid', r.x402.tx, 'and delivered'); return r; }
   log('x402:', r.why);
+  if (r.paid) {
+    // paid but not delivered: use the signal that was paid for, read from the risk topic. Never a second payment in this decision.
+    const seq = Number(r.paid.topicSeq.split('#')[1]); const c = await topicMsg(seq);
+    if (c.ok) return { ok: true, regime: c.body.regime, score: c.body.score, basis: c.body.basis, seq, ts: c.ts, age_min: c.age_min, topic: cfg.topic, account: cfg.account,
+      x402: { ...r.paid, url, delivered: false, why: String(r.why).slice(0, 120) } };
+    return { ok: false, why: `paid for ${r.paid.topicSeq} (${r.paid.tx}) but it cannot be verified on the topic: ${c.why}`, x402_unverified: r.paid };
+  }
   const t = await readRiskSignal(cfg); // the signal is public on the risk topic too
-  if (t.ok && r.paid && `${t.topic}#${t.seq}` === r.paid.topicSeq) return { ...t, x402: { ...r.paid, url, delivered: false, why: String(r.why).slice(0, 120) } };
   return { ...t, ...(r.requirements ? { x402_probe: { ...r.requirements, note: String(r.why).slice(0, 80) } } : {}) };
 }
 
@@ -655,7 +664,7 @@ async function main() {
       const s = readState(); const fund = Number(arg);
       if (!s.treasury) throw new Error('not set up');
       if (s.customer) { log('customer already set up:', s.customer, hashscan('account', s.customer)); return; }
-      const r = await createCustomer({ opClient: client, fund, live: LIVE, send: submit,
+      const r = await createCustomer({ opClient: client, fund, live: LIVE, send: submit, ledger: (id) => settleTx(id, { waitMs: 60_000 }),
         findByKey: async (pub) => (await getJson(`${MIRROR}/api/v1/accounts?account.publickey=${pub}&limit=2`, undefined, 3)).accounts?.find((a) => a.key?.key === pub)?.account || null });
       if (!r.account) { log('dry:', r.dry); return; }
       if (!LIVE) { log('dry: customer account', r.account, `(${r.resumed}); state.json not changed`); return; }

@@ -14,7 +14,7 @@
 // client submits itself; the server only verifies it. The memo is the same as the existing per-signal payment plus " x402 <nonce>", so
 // one transfer is both the x402 settlement and the per-signal payment verify-claims checks (never two payments for one signal).
 // Everything that touches the network is injected (mirror, pay, fetchFn), so test/x402.test.mjs runs it against a mock mirror.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { AccountId, Hbar, TransactionId, TransferTransaction } from '@hiero-ledger/sdk';
 import { verifyRisk, riskPaymentMemo, RISK_VALID_MIN, RISK_PRICE_HBAR } from './risk.mjs';
 
@@ -24,6 +24,8 @@ export const PRICE_TINYBAR = Math.round(RISK_PRICE_HBAR * 1e8);
 export const MAX_X_PAYMENT_BYTES = 2048;
 const ACCT = /^0\.0\.\d{1,12}$/;
 const NONCE = /^[0-9a-f]{32}$/;
+const TOKEN = /^[0-9a-f]{32}$/;
+export const CLAIM_GRACE_SEC = 120; // a payment that reached consensus in time may still be claimed this long after expiry
 const SDK_TXID = /^0\.0\.\d{1,12}@\d{1,12}\.\d{1,9}$/;
 
 /** The memo of an x402 payment for one signal (<= 100 bytes): the per-signal memo plus the server's nonce. */
@@ -49,15 +51,15 @@ export function buildX402Transfer({ client, payer, payTo, amountTinybar, memo })
 }
 
 /** Encode / decode the X-PAYMENT header (base64 JSON). decode returns null on anything malformed. */
-export const encodePayment = ({ transactionId, nonce, payer }) => b64json({ x402Version: X402_VERSION, scheme: 'exact', network: NETWORK, payload: { transactionId, nonce, payer } });
+export const encodePayment = ({ transactionId, nonce, payer, claimToken }) => b64json({ x402Version: X402_VERSION, scheme: 'exact', network: NETWORK, payload: { transactionId, nonce, payer, claim_token: claimToken } });
 export function decodePayment(header) {
   if (typeof header !== 'string' || !header.length || header.length > MAX_X_PAYMENT_BYTES || !/^[A-Za-z0-9+/=]+$/.test(header)) return null;
   let p; try { p = JSON.parse(Buffer.from(header, 'base64').toString('utf8')); } catch { return null; }
   const pl = p?.payload;
   if (!p || p.x402Version !== X402_VERSION || p.scheme !== 'exact' || p.network !== NETWORK || !pl || typeof pl !== 'object') return null;
-  if (!SDK_TXID.test(String(pl.transactionId)) || !NONCE.test(String(pl.nonce)) || !ACCT.test(String(pl.payer))) return null;
+  if (!SDK_TXID.test(String(pl.transactionId)) || !NONCE.test(String(pl.nonce)) || !ACCT.test(String(pl.payer)) || !TOKEN.test(String(pl.claim_token))) return null;
   if (!String(pl.transactionId).startsWith(`${pl.payer}@`)) return null; // the payer named is the account that paid the fee
-  return { transactionId: pl.transactionId, nonce: pl.nonce, payer: pl.payer };
+  return { transactionId: pl.transactionId, nonce: pl.nonce, payer: pl.payer, claimToken: pl.claim_token };
 }
 
 /**
@@ -108,47 +110,63 @@ export function checkSignalMsg(m, cfg, nowMs, maxAgeMin = RISK_VALID_MIN) {
  * @param store { has(txId), add(txId, info) } payments already used (persisted by the caller across restarts)
  */
 export function createGate({ cfg, mirror, store, resource, priceTinybar = PRICE_TINYBAR, maxTimeoutSeconds = 300, now = () => Date.now(),
-  nonce = () => randomBytes(16).toString('hex'), maxPending = 2000, ratePerMin = 60 }) {
+  nonce = () => randomBytes(16).toString('hex'), token = () => randomBytes(16).toString('hex'), maxPending = 2000, maxPendingPerIp = 5, ratePerMin = 60,
+  maxBuckets = 10000, newestCacheMs = 10_000 }) {
   if (!ACCT.test(String(cfg?.account)) || !ACCT.test(String(cfg?.topic)) || !/^0[23][0-9a-f]{64}$/.test(String(cfg?.public_key))) throw new Error('bad risk agent config');
   if (!(Number.isInteger(priceTinybar) && priceTinybar > 0)) throw new Error('bad price');
-  const pending = new Map(); // nonce -> { seq, issuedAtSec, expiresAtSec, busy }
+  // nonce -> { seq, issuedAtSec, expiresAtSec, busy, token, ip }. The nonce goes on the ledger (in the memo); the claim token never does,
+  // so someone who reads a payment on the mirror node cannot claim the signal before the payer.
+  const pending = new Map();
   const busyTx = new Set();
   const buckets = new Map(); // ip -> { tokens, at }
   const json = (status, body, headers = {}) => ({ status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers }, body });
-  const requirements = (n, seq, issuedAtSec) => ({
+  const requirements = (n, seq, issuedAtSec, tok) => ({
     scheme: 'exact', network: NETWORK, maxAmountRequired: String(priceTinybar), resource, mimeType: 'application/json',
     description: `Cosign risk agent: signed regime signal ${cfg.topic}#${seq} (x402-style; Hedera-native settlement verified on the mirror node, no facilitator)`,
     payTo: cfg.account, maxTimeoutSeconds, asset: 'HBAR',
-    extra: { nonce: n, memo: x402Memo(cfg.topic, seq, n), signal: `${cfg.topic}#${seq}`, issued_at: issuedAtSec, expires_at: issuedAtSec + maxTimeoutSeconds,
-      settlement: 'submit one CryptoTransfer of exactly maxAmountRequired tinybars to payTo with extra.memo, then retry with X-PAYMENT' },
+    extra: { nonce: n, claim_token: tok, memo: x402Memo(cfg.topic, seq, n), signal: `${cfg.topic}#${seq}`, issued_at: issuedAtSec, expires_at: issuedAtSec + maxTimeoutSeconds,
+      settlement: 'submit one CryptoTransfer of exactly maxAmountRequired tinybars to payTo with extra.memo, then retry with X-PAYMENT (payload: transactionId, nonce, payer, claim_token; keep claim_token private)' },
   });
-  const limited = (ip) => {
+  // IPv6 clients are limited per /64 (address churn inside one prefix is free)
+  const ipKey = (ip) => { const v = String(ip).replace(/^::ffff:/, ''); return v.includes(':') ? v.split(':').slice(0, 4).join(':') + '::/64' : v; };
+  const limited = (rawIp) => {
+    const ip = ipKey(rawIp);
     const t = now(), b = buckets.get(ip) || { tokens: ratePerMin, at: t };
     b.tokens = Math.min(ratePerMin, b.tokens + ((t - b.at) / 60000) * ratePerMin); b.at = t;
-    if (buckets.size > 10000 && !buckets.has(ip)) buckets.clear();
-    buckets.set(ip, b);
+    buckets.delete(ip); buckets.set(ip, b); // most recent last
+    while (buckets.size > maxBuckets) buckets.delete(buckets.keys().next().value); // evict the least recently seen, never everyone
     if (b.tokens < 1) return true;
     b.tokens -= 1; return false;
   };
-  const prune = () => { const t = now() / 1000; for (const [k, v] of pending) if (v.expiresAtSec < t && !v.busy) pending.delete(k); };
+  const prune = () => { const t = now() / 1000; for (const [k, v] of pending) if (v.expiresAtSec + CLAIM_GRACE_SEC < t && !v.busy) pending.delete(k); };
+  let newest = { at: -Infinity, m: null };
+  const newestSignal = async () => { // cached briefly: every 402 must not cost a mirror-node read
+    if (now() - newest.at > newestCacheMs) newest = { at: now(), m: await mirror.newestSignal() };
+    return newest.m;
+  };
 
-  async function challenge(error) {
-    const m = await mirror.newestSignal();
-    const c = checkSignalMsg(m, cfg, now());
+  async function challenge(ip) {
+    const c = checkSignalMsg(await newestSignal(), cfg, now());
     if (!c.ok) return json(503, { x402Version: X402_VERSION, error: `no signal for sale: ${c.why}` });
     prune();
     if (pending.size >= maxPending) return json(503, { x402Version: X402_VERSION, error: 'too many open payment requests; retry later' });
-    const n = nonce(), issuedAtSec = Math.floor(now() / 1000);
-    pending.set(n, { seq: c.seq, issuedAtSec, expiresAtSec: issuedAtSec + maxTimeoutSeconds, busy: false });
-    return json(402, { x402Version: X402_VERSION, error: error || 'X-PAYMENT header is required', accepts: [requirements(n, c.seq, issuedAtSec)] });
+    const key = ipKey(ip); let mine = 0;
+    for (const v of pending.values()) if (v.ip === key) mine++;
+    if (mine >= maxPendingPerIp) return json(429, { x402Version: X402_VERSION, error: `at most ${maxPendingPerIp} open payment requests per client; use or let one expire` }, { 'retry-after': '30' });
+    const n = nonce(), tok = token(), issuedAtSec = Math.floor(now() / 1000);
+    pending.set(n, { seq: c.seq, issuedAtSec, expiresAtSec: issuedAtSec + maxTimeoutSeconds, busy: false, token: tok, ip: key });
+    return json(402, { x402Version: X402_VERSION, error: 'X-PAYMENT header is required', accepts: [requirements(n, c.seq, issuedAtSec, tok)] });
   }
+  const sameToken = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && timingSafeEqual(x, y); };
   const refuse = (error, extra = {}) => json(402, { x402Version: X402_VERSION, error, ...extra });
 
   async function settle(p) {
     if (store.has(p.transactionId)) return refuse('payment already used');
     const want = pending.get(p.nonce);
     if (!want) return refuse('unknown or expired nonce: request /signal again for new payment requirements');
-    if (want.expiresAtSec < now() / 1000) { pending.delete(p.nonce); return refuse('nonce expired: request /signal again'); }
+    if (!sameToken(p.claimToken, want.token)) return refuse('claim token does not match this nonce');
+    // a payment that reached consensus before expires_at can be claimed for CLAIM_GRACE_SEC more (checkPayment checks the consensus time)
+    if (want.expiresAtSec + CLAIM_GRACE_SEC < now() / 1000) { pending.delete(p.nonce); return refuse('nonce expired: request /signal again'); }
     if (want.busy || busyTx.has(p.transactionId)) return json(409, { x402Version: X402_VERSION, error: 'this payment is being verified; retry in a few seconds' });
     want.busy = true; busyTx.add(p.transactionId);
     try {
@@ -180,7 +198,7 @@ export function createGate({ cfg, mirror, store, resource, priceTinybar = PRICE_
         if (route !== '/signal') return json(404, { error: 'not found' });
         if (method !== 'GET') return json(405, { error: 'GET only' }, { allow: 'GET' });
         const h = headers['x-payment'];
-        if (h == null || h === '') return await challenge();
+        if (h == null || h === '') return await challenge(ip);
         const p = decodePayment(Array.isArray(h) ? h[0] : h);
         if (!p) return refuse('malformed X-PAYMENT header');
         return await settle(p);
@@ -196,14 +214,22 @@ export function createGate({ cfg, mirror, store, resource, priceTinybar = PRICE_
  * @param pay async ({ payTo, amountTinybar, memo, topicSeq }) -> SDK transaction id (the caller submits; it marks the signal paid first)
  * @param alreadyPaid (topicSeq) -> bool : a signal paid before is not paid again (the caller reads it from the topic instead)
  * @param onLedger async (seq, body) -> bool : the delivered signal is the one on the risk topic (optional cross-check)
+ * @param beforePay async (seq) -> { ok, why } : the signal named is on the risk topic, verified, fresh and the newest one (checked BEFORE
+ *        paying, so a server cannot sell a stale or missing signal); required whenever `pay` is given
  * @returns { ok: true, regime, score, basis, seq, ts, age_min, topic, account, x402 } | { ok: false, why, paid?, topicSeq? }
  */
-export async function fetchSignalX402({ url, cfg, pay, alreadyPaid = () => false, onLedger = null, fetchFn = fetch, payer, now = () => Date.now(),
+export async function fetchSignalX402({ url, cfg, pay, alreadyPaid = () => false, onLedger = null, beforePay = null, fetchFn = fetch, payer, now = () => Date.now(),
   tries = 8, waitMs = 3000, maxPriceTinybar = PRICE_TINYBAR, log = () => {} }) {
   if (!/^https?:\/\/[^\s]{1,200}$/.test(String(url))) return { ok: false, why: 'bad COSIGN_RISK_URL' };
   const get = async (headers = {}) => {
-    const r = await fetchFn(url, { headers, signal: AbortSignal.timeout(20000) });
-    const text = await r.text();
+    const r = await fetchFn(url, { headers, redirect: 'error', signal: AbortSignal.timeout(20000) });
+    // read at most 64 KB, streamed: a large answer is refused without being buffered
+    let text = '';
+    if (r.body?.getReader) {
+      const rd = r.body.getReader(), dec = new TextDecoder(); let n = 0;
+      for (;;) { const { done, value } = await rd.read(); if (done) break; n += value.length; if (n > 64 * 1024) { await rd.cancel().catch(() => {}); throw new Error('x402 answer too large'); } text += dec.decode(value, { stream: true }); }
+      text += dec.decode();
+    } else text = await r.text();
     if (text.length > 64 * 1024) throw new Error('x402 answer too large');
     let body = null; try { body = JSON.parse(text); } catch { /* not json */ }
     return { status: r.status, body, header: (k) => r.headers.get(k) };
@@ -220,14 +246,19 @@ export async function fetchSignalX402({ url, cfg, pay, alreadyPaid = () => false
   if (!NONCE.test(String(n)) || !sig || sig[1] !== cfg.topic) return { ok: false, why: 'payment requirements name no nonce or another topic' };
   const seq = Number(sig[2]), topicSeq = `${cfg.topic}#${seq}`, memo = x402Memo(cfg.topic, seq, n);
   if (req.extra.memo !== memo) return { ok: false, why: 'the memo asked for does not bind the nonce and the signal' };
+  const claimToken = req.extra?.claim_token;
+  if (!TOKEN.test(String(claimToken))) return { ok: false, why: 'payment requirements carry no claim token' };
   const requirements = { resource: req.resource, payTo: req.payTo, amount: req.maxAmountRequired, nonce: n, signal: topicSeq, expires_at: req.extra.expires_at };
   if (alreadyPaid(topicSeq)) return { ok: false, why: `signal ${topicSeq} was paid for already`, already: true, topicSeq, requirements };
   if (!pay) return { ok: false, why: 'dry: payment requirements read, nothing paid', dry: true, topicSeq, requirements };
+  if (!beforePay) return { ok: false, why: 'no pre-payment check of the signal: not paying', topicSeq, requirements };
+  let pre; try { pre = await beforePay(seq); } catch (e) { pre = { ok: false, why: String(e.message).slice(0, 60) }; }
+  if (!pre?.ok) return { ok: false, why: `signal ${topicSeq} not paid: ${String(pre?.why || 'pre-payment check failed').slice(0, 80)}`, topicSeq, requirements };
   let txId;
   try { txId = await pay({ payTo: req.payTo, amountTinybar: amount, memo, topicSeq }); }
   catch (e) { return { ok: false, why: `payment failed: ${String(e.message).slice(0, 80)}`, topicSeq }; }
   log('x402 paid', txId, topicSeq);
-  const header = encodePayment({ transactionId: txId, nonce: n, payer });
+  const header = encodePayment({ transactionId: txId, nonce: n, payer, claimToken });
   let last = null;
   for (let i = 0; i < tries; i++) {
     try { last = await get({ 'X-PAYMENT': header }); } catch (e) { last = { status: 0, body: { error: String(e.message).slice(0, 60), retryable: true } }; }

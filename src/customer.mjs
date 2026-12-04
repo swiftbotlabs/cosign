@@ -13,15 +13,23 @@ const ACCT = /^0\.0\.\d{1,12}$/;
 
 /** Read the customer key file: refuses a symlink, a file other users can read, or an incomplete file. Never prints the key. */
 export function readCustomerSecret(file = CUSTOMER_ENV_FILE(), { needAccount = true } = {}) {
-  const st = fs.lstatSync(file);
-  if (st.isSymbolicLink()) throw new Error('customer key file is a symlink: refused');
-  if (!st.isFile()) throw new Error('customer key file is not a regular file');
-  if ((st.mode & 0o077) !== 0) throw new Error('customer key file must be mode 600');
-  if (st.size > 4096) throw new Error('customer key file too large');
-  const env = Object.fromEntries(fs.readFileSync(file, 'utf8').split('\n').map((l) => l.match(/^([A-Z_]+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].trim()]));
+  if (fs.lstatSync(file).isSymbolicLink()) throw new Error('customer key file is a symlink: refused');
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
+  catch (e) { throw new Error(e.code === 'ELOOP' ? 'customer key file is a symlink: refused' : `customer key file: ${e.code || 'unreadable'}`); }
+  let text;
+  try {
+    const st = fs.fstatSync(fd); // checks on the file actually opened
+    if (!st.isFile()) throw new Error('customer key file is not a regular file');
+    if ((st.mode & 0o077) !== 0) throw new Error('customer key file must be mode 600');
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) throw new Error('customer key file is not owned by this user');
+    if (st.size > 4096) throw new Error('customer key file too large');
+    text = fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+  const env = Object.fromEntries(text.split('\n').map((l) => l.match(/^([A-Z_]+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].trim()]));
   if (!/^[0-9a-f]{64}$/.test(env.CUSTOMER_KEY || '')) throw new Error('customer key file has no valid CUSTOMER_KEY');
   if (needAccount && !ACCT.test(env.CUSTOMER_ACCOUNT || '')) throw new Error('customer key file has no CUSTOMER_ACCOUNT');
-  return { key: PrivateKey.fromStringECDSA(env.CUSTOMER_KEY), account: env.CUSTOMER_ACCOUNT || null };
+  return { key: PrivateKey.fromStringECDSA(env.CUSTOMER_KEY), account: env.CUSTOMER_ACCOUNT || null, createTx: /^0\.0\.\d{1,12}@\d{1,12}\.\d{1,9}$/.test(env.CUSTOMER_CREATE_TX || '') ? env.CUSTOMER_CREATE_TX : null };
 }
 
 /** The customer's deposit: its own transaction id (it pays the fee), its own key signs, HBAR from the customer to the treasury only. */
@@ -45,19 +53,33 @@ export function customerClient(account, key) {
 }
 
 /**
- * customer-setup: idempotent and crash-safe. Order: key file first (wx: never overwritten), then the account, then CUSTOMER_ACCOUNT
- * appended. A rerun after a crash between the account and the append finds the account by its public key on the mirror node.
+ * customer-setup: idempotent and crash-safe. Order: key file first (wx: never overwritten), then the creation's transaction id
+ * (CUSTOMER_CREATE_TX, written BEFORE it is sent), then the account, then CUSTOMER_ACCOUNT. A rerun reads the ledger first: the saved
+ * creation succeeded -> its account is used; still unknown -> refused (try later); failed or never reached consensus -> created again.
  * @param opClient the operator's client (pays the creation and the initial balance); findByKey async (pubHex) -> account id | null
+ * @param ledger async (sdkTxId) -> { state: 'done'|'absent'|'unknown', result, tx } (src/autonomy.mjs ledgerTx)
  * @param send submit(tx, client, label) from src/hedera.mjs (the send guard)
  */
-export async function createCustomer({ opClient, fund, findByKey, send, file = CUSTOMER_ENV_FILE(), live }) {
+export async function createCustomer({ opClient, fund, findByKey, ledger, send, file = CUSTOMER_ENV_FILE(), live }) {
   if (!(Number.isFinite(fund) && fund > 0 && fund <= MAX_FUND_HBAR)) throw new Error(`fund must be 0-${MAX_FUND_HBAR} HBAR`);
   let key, account = null;
   if (fs.existsSync(file) || (() => { try { return fs.lstatSync(file).isSymbolicLink(); } catch { return false; } })()) {
-    ({ key, account } = readCustomerSecret(file, { needAccount: false }));
+    let createTx;
+    ({ key, account, createTx } = readCustomerSecret(file, { needAccount: false }));
     if (account) return { account, resumed: 'already created' };
-    account = await findByKey(key.publicKey.toStringRaw());
-    if (account) { fs.appendFileSync(file, `CUSTOMER_ACCOUNT=${account}\n`); return { account, resumed: 'found on the mirror node by its key' }; }
+    if (createTx) {
+      const r = await ledger(createTx);
+      if (r.state === 'unknown') throw new Error(`the ledger cannot tell yet whether ${createTx} created the account; try again in a few minutes`);
+      if (r.state === 'done' && r.result === 'SUCCESS') {
+        account = /^0\.0\.\d+$/.test(String(r.tx?.entity_id)) ? r.tx.entity_id : await findByKey(key.publicKey.toStringRaw());
+        if (!account) throw new Error(`${createTx} succeeded but the account is not readable yet; try again`);
+        fs.appendFileSync(file, `CUSTOMER_ACCOUNT=${account}\n`); return { account, resumed: 'creation found on the ledger' };
+      }
+      // failed or never reached consensus: safe to create (below)
+    } else {
+      account = await findByKey(key.publicKey.toStringRaw());
+      if (account) { fs.appendFileSync(file, `CUSTOMER_ACCOUNT=${account}\n`); return { account, resumed: 'found on the mirror node by its key' }; }
+    }
   }
   if (!live) return { account: null, dry: `would create a key, an account funded with ${fund} HBAR by the operator, and write ${file} (mode 600)` };
   if (!key) {
@@ -65,7 +87,10 @@ export async function createCustomer({ opClient, fund, findByKey, send, file = C
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, `CUSTOMER_KEY=${key.toStringRaw()}\n`, { mode: 0o600, flag: 'wx' });
   }
-  const a = await send(new AccountCreateTransaction().setKeyWithoutAlias(key.publicKey).setInitialBalance(new Hbar(fund)).setAccountMemo('Cosign demo customer'), opClient, 'customer account create');
+  const tx = new AccountCreateTransaction().setTransactionId(TransactionId.generate(opClient.operatorAccountId))
+    .setKeyWithoutAlias(key.publicKey).setInitialBalance(new Hbar(fund)).setAccountMemo('Cosign demo customer');
+  fs.appendFileSync(file, `CUSTOMER_CREATE_TX=${tx.transactionId.toString()}\n`); // saved before it is sent
+  const a = await send(tx, opClient, 'customer account create');
   account = a.receipt.accountId.toString();
   fs.appendFileSync(file, `CUSTOMER_ACCOUNT=${account}\n`);
   return { account, created_tx: a.txId };

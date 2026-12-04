@@ -122,3 +122,28 @@ test('x402 payment claim: memo binds the nonce the decision names; the plain per
   assert.equal(memoNamesSignal(riskPaymentMemo(reg.topic, 5), reg.topic, 5, nonce), false);
   assert.equal(memoNamesSignal(`${riskPaymentMemo(reg.topic, 5)} x402 ZZ`, reg.topic, 5, null), false);
 });
+
+test('customer-setup resume reads the ledger for the saved creation: unknown -> refused, success -> that account, failed -> created again', async () => {
+  let sends = 0;
+  const send = async () => { sends++; return { receipt: { accountId: AccountId.fromString('0.0.8100') }, txId: 'x' }; };
+  const withTx = (name) => { const f = path.join(TMP, name); fs.writeFileSync(f, `CUSTOMER_KEY=${customerKey.toStringRaw()}\nCUSTOMER_CREATE_TX=0.0.1001@1796400000.000000001\n`, { mode: 0o600 }); return f; };
+  const never = async () => { throw new Error('findByKey must not decide when a creation id is saved'); };
+  await assert.rejects(createCustomer({ opClient: client, fund: 20, findByKey: never, ledger: async () => ({ state: 'unknown' }), send, file: withTx('u.env'), live: true }), /cannot tell yet/);
+  assert.equal(sends, 0);
+  const ok = await createCustomer({ opClient: client, fund: 20, findByKey: never, ledger: async () => ({ state: 'done', result: 'SUCCESS', tx: { entity_id: '0.0.8101' } }), send, file: withTx('s.env'), live: true });
+  assert.equal(ok.account, '0.0.8101'); assert.equal(sends, 0); assert.equal(readCustomerSecret(path.join(TMP, 's.env')).account, '0.0.8101');
+  const f = withTx('f.env');
+  const again = await createCustomer({ opClient: client, fund: 20, findByKey: never, ledger: async () => ({ state: 'done', result: 'INSUFFICIENT_PAYER_BALANCE' }), send, file: f, live: true });
+  assert.equal(again.account, '0.0.8100'); assert.equal(sends, 1);
+  // the new creation id was saved before sending (it is the last one in the file)
+  assert.ok(readCustomerSecret(f).createTx && readCustomerSecret(f).createTx !== '0.0.1001@1796400000.000000001');
+});
+
+test('the creation id is written to the key file before the creation is sent (a crash during the send is recoverable)', async () => {
+  const file = path.join(TMP, 'order.env');
+  let seen = null;
+  const send = async (tx) => { seen = readCustomerSecret(file, { needAccount: false }).createTx; assert.equal(seen, tx.transactionId.toString()); throw new Error('timeout'); };
+  await assert.rejects(createCustomer({ opClient: client, fund: 5, findByKey: async () => null, ledger: async () => ({ state: 'unknown' }), send, file, live: true }), /timeout/);
+  assert.match(seen, /^0\.0\.8008@/);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});

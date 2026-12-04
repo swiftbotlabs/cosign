@@ -105,15 +105,20 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   network: "hedera-testnet", maxAmountRequired` in tinybars, `payTo` = the risk agent's account, `asset: "HBAR"`, `resource`,
   `maxTimeoutSeconds` }]) and a fresh nonce. Cosign (`propose` with `COSIGN_RISK_URL` set) pays with one CryptoTransfer whose memo
   binds that nonce and the signal (`cosign pays risk signal <topic>#<seq> x402 <nonce>`) and retries with an `X-PAYMENT` header
-  naming the transaction. The server reads the transaction on the public mirror node and checks it (succeeded, plain transfer, paid
+  naming the transaction and a claim token that never goes on chain (so nobody who reads the payment on the mirror node can claim
+  the signal first). The server reads the transaction on the public mirror node and checks it (succeeded, plain transfer, paid
   by the payer named, exactly the price to `payTo`, the memo with this nonce, after the nonce was issued and before it expired, never
   used before) and only then returns the signed signal with an `X-PAYMENT-RESPONSE` receipt. Cosign refuses to pay any other account
   or a higher price, checks the signal's signature against the registered key and against the copy on the risk topic. Honest naming:
   this is **x402-style with Hedera-native settlement verified on the mirror node, and no facilitator**; it is not the EVM `exact`
-  scheme (EIP-3009). The same transfer is the per-signal payment, so a signal is never paid twice. `verify-claims --x402 N` checks it.
-- **A customer pays in from its own account** (`node src/agent.mjs customer-setup <hbar>`, `deposit <hbar> --from customer`). A
-  separate testnet account with its own key (not the agent's, not the owner's) pays the treasury and its own fee; the trail's
-  `deposit` message names the payer account. `verify-claims --customer N` checks the payer, its key, the amount and the order.
+  scheme (EIP-3009). The same transfer is the per-signal payment, so a signal is never paid twice. `verify-claims --x402 N` checks
+  the payment and that its memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger (the server's
+  log and used-payments file record it).
+- **Deposits from a separate customer account** (`node src/agent.mjs customer-setup <hbar>`, `deposit <hbar> --from customer`). A demo
+  customer: a separate testnet account that we created and funded from the operator account, with its own key (not the agent's,
+  not the owner's). It pays the treasury and its own fee, and the trail's `deposit` message names the payer account. It is still our
+  money moving through a second account, not a real customer. `verify-claims --customer N` checks the payer, its key, the amount
+  and the order.
 - **A live page** (`site/`: one static HTML page, no build step, no server) reads the mirror node in the browser: treasury balances
   and the SAUCE share against the band (with a live quoter price), the allowance left, the hourly loop's last decision, the risk
   agent's newest signal and the last 15 trail messages decoded, each linked to HashScan. When a decision's model call fell back

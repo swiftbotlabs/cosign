@@ -28,12 +28,19 @@ const CHECK_MS = Number(process.env.COSIGN_RISK_CHECK_MS || 300_000), MAX_FAILS 
 const line = (s) => { const l = `${new Date().toISOString()} ${s}`; try { fs.appendFileSync(LOG, l + '\n'); } catch { /* log dir gone: stdout still has it */ } console.log(l); };
 
 const cfg = JSON.parse(fs.readFileSync(path.join(DATA, 'risk.json'), 'utf8'));
-const used = (() => { try { const j = JSON.parse(fs.readFileSync(USED, 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; } catch { return {}; } })();
+// used payments: a missing file is a fresh start; a file that does not parse stops the server (never forget what was paid)
+const used = (() => {
+  if (!fs.existsSync(USED)) return {};
+  const j = JSON.parse(fs.readFileSync(USED, 'utf8'));
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${USED} is not a JSON object: refusing to start`);
+  return j;
+})();
 const store = {
   has: (id) => Object.hasOwn(used, id),
   add: async (id, info) => {
-    used[id] = info;
-    const tmp = `${USED}.tmp`; fs.writeFileSync(tmp, JSON.stringify(used), { mode: 0o640 }); fs.renameSync(tmp, USED); // written before the 200 goes out
+    const next = { ...used, [id]: info };
+    const tmp = `${USED}.tmp`; fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o640 }); fs.renameSync(tmp, USED); // on disk before the 200 goes out
+    used[id] = info; // and in memory only once it is on disk
   },
 };
 const mirrorFetch = async (p) => {
@@ -52,8 +59,18 @@ const mirror = {
 const resource = process.env.COSIGN_RISK_PUBLIC_URL || `http://${HOST}:${PORT}/signal`;
 const gate = createGate({ cfg, mirror, store, resource });
 
+// Behind a local tunnel or proxy every client arrives from 127.0.0.1: with COSIGN_RISK_TRUST_PROXY=1 (and only for loopback peers) the
+// client address is taken from CF-Connecting-IP or the first X-Forwarded-For entry, so the per-client limits still apply.
+const TRUST_PROXY = process.env.COSIGN_RISK_TRUST_PROXY === '1';
+const clientIp = (req) => {
+  const peer = req.socket.remoteAddress || '?';
+  if (!TRUST_PROXY || !/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer;
+  const h = req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0];
+  const v = String(h || '').trim();
+  return /^[0-9a-fA-F:.]{2,45}$/.test(v) ? v : peer;
+};
 const server = http.createServer(async (req, res) => {
-  const ip = req.socket.remoteAddress || '?';
+  const ip = clientIp(req);
   const out = await gate.handle({ method: req.method, path: req.url, headers: req.headers, ip });
   res.writeHead(out.status, out.headers); res.end(JSON.stringify(out.body));
   const who = createHash('sha256').update(ip).digest('hex').slice(0, 8);

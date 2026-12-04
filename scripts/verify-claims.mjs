@@ -285,18 +285,22 @@ if (paid.length || regMsg || RISK_MIN != null || X402_MIN != null) {
     const dup = seenSeq.has(seq); seenSeq.add(seq);
     if (c.ok && !dup) { riskOk++; if (viaX) x402Ok++; }
     const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
-    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once${viaX ? ', over the x402-style endpoint (Hedera-native settlement, nonce in the memo, verified on the mirror node)' : ''}`,
+    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once${viaX ? ', with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)' : ''}`,
       `signal ${safe(d.body.sig?.risk)} on ${reg ? TOP(reg.topic) : 'unregistered topic'}; payment ${pay ? L(`${(pay.transfers || []).find((x) => x.account === reg?.account)?.amount / 1e8} HBAR`, `https://hashscan.io/testnet/transaction/${pay.consensus_timestamp}`) : 'not found'} ${pay ? T(pay.consensus_timestamp) : ''}; decision ${S(d.seq)}${dup ? '; DUPLICATE payment for the same signal' : ''}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
   }
 }
 if (RISK_MIN != null) claim(riskOk >= RISK_MIN, `At least ${RISK_MIN} risk-agent signal(s) used, verified and paid`, `${riskOk}`);
-if (X402_MIN != null) claim(x402Ok >= X402_MIN, `At least ${X402_MIN} risk signal(s) bought over the x402-style endpoint`, `${x402Ok}`);
+if (X402_MIN != null) claim(x402Ok >= X402_MIN, `At least ${X402_MIN} risk signal(s) paid with an x402-style payment (nonce-bound memo)`, `${x402Ok}`);
 
 // 7d deposits paid by the separate customer account (round 5)
 const custDeps = msgs.filter((m) => m.body?.type === 'deposit' && m.body.payer === 'customer');
 let custOk = 0;
+const custSeen = new Set();
 for (const d of custDeps) {
   try {
+    const key = mirrorTxId(d.body.tx);
+    if (key && custSeen.has(key)) { claim(false, `Deposit ${S(d.seq)}: the same transfer was posted twice`, `${safe(d.body.tx)} already counted`); continue; }
+    if (key) custSeen.add(key);
     const tid = mirrorTxId(d.body.tx);
     const tx = tid ? (await getJson(`${MIRROR}/api/v1/transactions/${tid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') || null : null;
     const account = /^0\.0\.\d+$/.test(String(d.body.from)) ? await getJson(`${MIRROR}/api/v1/accounts/${d.body.from}`) : null;
@@ -304,11 +308,11 @@ for (const d of custDeps) {
     const c = checkCustomerDeposit({ msg: d, tx, account, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury }, agentKey, ownerKey });
     if (c.ok) custOk++;
     const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
-    claim(c.ok, `Deposit ${S(d.seq)}: ${safe(d.body.hbar)} HBAR paid into the treasury by the customer account ${ACC(String(d.body.from))}, not by the agent`,
+    claim(c.ok, `Deposit ${S(d.seq)}: ${safe(d.body.hbar)} HBAR paid into the treasury by a separate (demo) customer account ${ACC(String(d.body.from))} with its own key and fee, not by the agent account`,
       `${tx ? L('CryptoTransfer', `https://hashscan.io/testnet/transaction/${tx.consensus_timestamp}`) : 'no transfer found'} ${tx ? T(tx.consensus_timestamp) : ''} ${tx?.result || ''}, sent and paid by ${safe(String(tx?.transaction_id || '').split('-')[0])}; customer key ${safe(String(account?.key?.key || '').slice(0, 10))}… (agent ${agentKey?.slice(0, 10)}…, owner ${ownerKey?.slice(0, 10)}…)${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
   } catch (e) { claim(false, `Deposit ${S(d.seq)} by the customer: read back from the mirror node`, `could not read it: ${safe(String(e.message).slice(0, 160))}`); }
 }
-if (CUST_MIN != null) claim(custOk >= CUST_MIN, `At least ${CUST_MIN} deposit(s) paid by a separate customer account`, `${custOk}${custDeps.length ? `: ${custDeps.map((d) => S(d.seq)).join(', ')}` : ''}`);
+if (CUST_MIN != null) claim(custOk >= CUST_MIN, `At least ${CUST_MIN} deposit(s) paid by a separate (demo) customer account`, `${custOk}${custDeps.length ? `: ${custDeps.map((d) => S(d.seq)).join(', ')}` : ''}`);
 
 // 8 the hourly loop (optional: --loop N)
 const holds = msgs.filter((m) => m.body?.by === 'loop' && ['hold', 'proposal', 'refused'].includes(m.body?.type));
