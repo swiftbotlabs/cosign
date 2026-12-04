@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
+import { uaidAid, cosignAidInputs, COSIGN } from './src/identity.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(ROOT, 'web');
@@ -200,6 +201,19 @@ async function handleAction(req, res, id, action) {
   }
 }
 
+// The agent's identity: the HCS-14 UAID (derived from public inputs, so it is known before registration) and, once
+// scripts/identity.mjs has registered it, the HCS-11 profile topic (data/identity.json). Read-only.
+function identity() {
+  const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const out = { account: COSIGN.agent, network: COSIGN.network, uaid: uaidAid(cosignAidInputs({ version })), profile_topic: null, trail_seq: null };
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(path.dirname(DATA), 'identity.json'), 'utf8'));
+    if (typeof st.topic === 'string' && /^0\.0\.\d{1,12}$/.test(st.topic) && st.memo_tx && st.uaid === out.uaid) out.profile_topic = st.topic;
+    if (Number.isInteger(st.trail_seq)) out.trail_seq = st.trail_seq;
+  } catch { /* not registered yet */ }
+  return out;
+}
+
 export function createServer() {
   return http.createServer(async (req, res) => {
     try {
@@ -208,6 +222,7 @@ export function createServer() {
       if (p === '/api/proposals' && (req.method === 'GET' || req.method === 'HEAD')) {
         return json(res, 200, { proposals: loadRecords().map(summary) });
       }
+      if (p === '/api/identity' && (req.method === 'GET' || req.method === 'HEAD')) return json(res, 200, identity());
       let m = p.match(/^\/api\/proposals\/([^/]+)$/);
       if (m) {
         if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });

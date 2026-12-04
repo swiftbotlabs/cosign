@@ -166,3 +166,17 @@ test('server: refuses to start on port 8787', async () => {
   assert.equal(code, 2);
   assert.match(err, /8787/);
 });
+
+test('identity API: the HCS-14 UAID of the agent account, no profile until registered', async () => {
+  const s = await start();
+  try {
+    const r = await new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: s.port, path: '/api/identity' }, (res) => {
+      let b = ''; res.on('data', (d) => (b += d)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    }).on('error', reject));
+    assert.equal(r.status, 200);
+    const j = JSON.parse(r.body);
+    assert.equal(j.account, '0.0.11689387');
+    assert.match(j.uaid, /^uaid:aid:[1-9A-HJ-NP-Za-km-z]{60,66};uid=0;registry=self;proto=rest;nativeId=hedera:testnet:0\.0\.11689387$/);
+    assert.ok(j.profile_topic === null || /^0\.0\.\d+$/.test(j.profile_topic));
+  } finally { await s.stop(); }
+});

@@ -82,6 +82,10 @@
     refused_by_guard: { label: 'Refused by policy', tone: 'bad' },
     executed: { label: 'Executed', tone: 'ok' },
     rejected_by_owner: { label: 'Rejected by you', tone: 'neutral' },
+    hold: { label: 'Hold: no move', tone: 'neutral' },
+    not_scheduled: { label: 'Passed, not scheduled (cap)', tone: 'neutral' },
+    expired: { label: 'Expired: not co-signed in time', tone: 'neutral' },
+    withdrawn: { label: 'Withdrawn', tone: 'neutral' },
     approved: { label: 'Co-signed', tone: 'ok' },
     paused: { label: 'Paused', tone: 'bad' },
   };
@@ -397,6 +401,8 @@
     policy: 'Policy hash published', proposal: 'Proposal recorded', schedule: 'Swap scheduled, agent signed',
     approval: 'Owner co-signed', reject: 'Owner rejected', rejection: 'Owner rejected', execution: 'Swap executed',
     reconciliation: 'Reconciled against the mirror node', pause: 'Agent paused', refusal: 'Guard refused',
+    scheduled: 'Swap scheduled, agent signed', refused: 'Guard refused', hold: 'Hold recorded', expired: 'Not co-signed in time: withdrawn',
+    identity: 'Agent identity published',
   };
 
   function renderTrail(r) {
@@ -542,10 +548,27 @@
     return res.json();
   }
 
-  const STATUS_SHORT = { awaiting_owner: 'waiting', refused_by_guard: 'refused', executed: 'executed' };
+  const STATUS_SHORT = { awaiting_owner: 'waiting', refused_by_guard: 'refused', executed: 'executed', hold: 'hold', not_scheduled: 'not scheduled', expired: 'expired' };
+
+  // the agent's on-chain identity (HCS-14 UAID; the HCS-11 profile topic once registered)
+  async function loadIdentity() {
+    try {
+      const id = await getJSON('/api/identity');
+      if (!id || typeof id.uaid !== 'string' || !/^uaid:aid:[1-9A-HJ-NP-Za-km-z]{20,80};[a-z0-9=;:.]{1,120}$/i.test(id.uaid)) return;
+      $('ident-uaid').textContent = id.uaid;
+      const links = $('ident-links');
+      clear(links);
+      const net = id.network === 'mainnet' ? 'mainnet' : 'testnet';
+      if (typeof id.account === 'string' && HEDERA_ID.test(id.account)) links.appendChild(extLink(`https://hashscan.io/${net}/account/${id.account}`, `Agent ${id.account}`));
+      if (typeof id.profile_topic === 'string' && HEDERA_ID.test(id.profile_topic)) links.appendChild(extLink(`https://hashscan.io/${net}/topic/${id.profile_topic}`, `HCS-11 profile ${id.profile_topic}`));
+      else links.appendChild(el('span', null, 'profile not published yet'));
+      $('ident').hidden = false;
+    } catch { /* identity is optional */ }
+  }
 
   async function load() {
     wireActions();
+    loadIdentity();
     let list;
     try { list = await getJSON('/api/proposals'); } catch { return fatal('Could not reach the Cosign server. Check that it is running, then reload.'); }
     const items = Array.isArray(list && list.proposals) ? list.proposals.filter((x) => x && typeof x.id === 'string' && ID_RE.test(x.id)) : [];

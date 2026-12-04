@@ -251,6 +251,10 @@ h3 { font-size: 13.5px; font-weight: 500; color: var(--text-2); margin: 18px 0 6
 .foot { max-width: 1120px; margin: 0 auto; padding: 18px var(--pad) calc(28px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line-soft); }
 .foot p { margin: 0; color: var(--text-2); font-size: 13.5px; display: flex; gap: 8px; align-items: flex-start; }
 .foot svg { width: 16px; height: 16px; margin-top: 2px; color: var(--ok); }
+.ident { margin-top: 12px; display: grid; gap: 4px; font-size: 12.5px; color: var(--text-2); }
+.ident-label { font-weight: 500; color: var(--text); }
+.ident-uaid { font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; word-break: break-all; color: var(--text-2); }
+.ident-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
 
 /* confirm sheet */
 dialog {
