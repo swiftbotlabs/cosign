@@ -11,7 +11,7 @@
   "scripts": {
     "spike": "node spike/spike.mjs",
     "spike:dry": "node spike/spike.mjs --dry-run",
-    "test": "node --test test/identity.test.mjs test/loop.test.mjs test/options.test.mjs test/policy.test.mjs test/hedera.test.mjs test/reconcile.test.mjs test/server.test.mjs"
+    "test": "node --test test/keys.test.mjs test/identity.test.mjs test/loop.test.mjs test/options.test.mjs test/policy.test.mjs test/hedera.test.mjs test/reconcile.test.mjs test/server.test.mjs"
   },
   "dependencies": {
     "@hiero-ledger/sdk": "2.91.0",
