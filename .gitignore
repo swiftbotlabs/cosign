@@ -3,3 +3,5 @@ node_modules/
 *.log
 spike/run-*.json
 data/
+STATUS-finish.md
+RUNBOOK-final.md

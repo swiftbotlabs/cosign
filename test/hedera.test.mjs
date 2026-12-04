@@ -59,4 +59,6 @@ test('scheduled sell: no HBAR value, swap pays the router, unwrapWHBAR pays the 
   const [min, to] = iface.decodeFunctionData('unwrapWHBAR', calls[1]);
   assert.equal(min, minOutRaw); assert.equal(minOutRaw, 49_900_000n * 980_000n / 1_000_000n);
   assert.equal(to.toLowerCase(), longZero('0.0.5005'));
+  const { SWAP_GAS } = await import('../src/options.mjs');
+  assert.equal(Number(body.gas), SWAP_GAS.sell); // sells through this router use ~0.9M gas: a 450k limit would fail and still be billed
 });

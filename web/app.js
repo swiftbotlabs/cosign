@@ -279,6 +279,22 @@
     kvRow(dl, 'Max slippage', pct(d.p.max_slippage, 1), { note: num(d.L.max_slippage) ? `limit ${pct(d.L.max_slippage, 0)}` : '' });
     kvRow(dl, 'Minimum received', `${fmt(d.minOut, { digits: 6 })} ${to}`, { cls: 'kv-strong' });
     if (d.rate) kvRow(dl, 'Pool rate', `${fmt(d.rate, { digits: 4 })} SAUCE per HBAR`);
+    // newer records: the options code computed (each with its own live quote), the dress rehearsal, and the gas the treasury pays
+    const opts = r.options && Array.isArray(r.options.options) ? r.options.options : null;
+    const chosen = opts && typeof r.chosen_option === 'string' ? opts.find((o) => o && o.id === r.chosen_option) : null;
+    if (opts && opts.length) {
+      const passing = opts.filter((o) => o && o.precheck === 'pass').length;
+      kvRow(dl, 'Option chosen', chosen ? clean(chosen.id, 20) : 'not one of the quoted options', {
+        note: `${opts.length} quoted in code, ${passing} pass the pre-check`, noteCls: chosen ? 'ok' : 'bad',
+      });
+    }
+    const sim = r.simulation;
+    if (sim && typeof sim === 'object') {
+      kvRow(dl, 'Simulated from the treasury', sim.ok && num(sim.out) ? `${fmt(sim.out, { digits: 6 })} ${to}` : 'failed', {
+        note: sim.ok ? 'read-only dress rehearsal of this exact swap' : clean(String(sim.error || ''), 120), noteCls: sim.ok ? 'ok' : 'bad',
+      });
+    }
+    if (chosen && num(chosen.network_fee_hbar_max)) kvRow(dl, 'Network fee, at most', `${fmt(chosen.network_fee_hbar_max, { digits: 4 })} HBAR`, { note: 'gas, paid by the treasury' });
 
     $('after-h').textContent = 'After swap, before fees';
     const tb = $('tt-body');

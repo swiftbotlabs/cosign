@@ -13,7 +13,7 @@ import { execFile } from 'node:child_process';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(ROOT, 'web');
-const DATA = path.join(ROOT, 'data', 'proposals');
+const DATA = path.join(process.env.COSIGN_DATA_DIR ? path.resolve(process.env.COSIGN_DATA_DIR) : path.join(ROOT, 'data'), 'proposals');
 const FIXT = path.join(WEB, 'fixtures');
 
 const ID_RE = /^p-[a-z0-9-]{1,40}$/;

@@ -11,7 +11,7 @@ import {
   ScheduleSignTransaction, ScheduleDeleteTransaction, ScheduleInfoQuery, TransactionReceiptQuery,
   TopicMessageSubmitTransaction, Status, AccountAllowanceApproveTransaction, TokenId,
 } from '@hiero-ledger/sdk';
-import { Interface } from 'ethers';
+import { Interface, AbiCoder } from 'ethers';
 import { IDS, longZero, pathFor, DEC, ethCall } from './market.mjs';
 
 export const LIVE = process.env.COSIGN_LIVE === '1';
@@ -85,7 +85,7 @@ export async function approveRouterAllowance({ client, agentKey, ownerKey, treas
 const TOKEN_IDS = { SAUCE: IDS.sauce };
 
 /** Sell (token -> HBAR) scheduled like a buy: treasury pays, agent signs 1 of 2, agent is admin. No HBAR value is sent. */
-export async function buildScheduledSell({ client, agentKey, treasury, proposal, liveQuoteRaw, gas = 450_000, memo }) {
+export async function buildScheduledSell({ client, agentKey, treasury, proposal, liveQuoteRaw, gas = 1_000_000, memo }) {
   if (proposal.to !== 'HBAR' || !TOKEN_IDS[proposal.from]) throw new Error('sell must be SAUCE -> HBAR');
   const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC[proposal.from]));
   const minOutRaw = (BigInt(liveQuoteRaw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
@@ -178,4 +178,23 @@ export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
     // so the limit is 450k (2.3x the measured use) unless the estimate is lower
     return { gas: Math.min(450_000, Math.ceil(est * 1.15)), estimate: est };
   } catch { return { gas: 450_000, estimate: null }; }
+}
+
+/**
+ * Read-only dress rehearsal of the exact swap the schedule will run, from the treasury's own address (mirror contracts/call;
+ * no key, nothing sent). Catches a missing allowance, a short balance or a revert before the owner is asked to co-sign.
+ * Returns { ok, out (human units of proposal.to), out_raw, error }.
+ */
+export async function simulateSwap({ treasury, proposal, minOutRaw }) {
+  const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC[proposal.from]));
+  const deadlineSec = Math.floor(Date.now() / 1000) + 3600;
+  const buy = proposal.from === 'HBAR';
+  const data = buy ? buyCalldata({ to: proposal.to, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec })
+    : sellCalldata({ from: proposal.from, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec });
+  try {
+    const r = await ethCall({ from: longZero(treasury), to: longZero(IDS.router), data, gas: 1_500_000, ...(buy ? { value: Number(amountInRaw) } : {}) });
+    const [results] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], r.result);
+    const raw = AbiCoder.defaultAbiCoder().decode(['uint256'], results[0])[0];
+    return { ok: raw >= minOutRaw, out_raw: raw.toString(), out: Number(raw) / 10 ** DEC[proposal.to], error: raw >= minOutRaw ? null : 'simulated output below the minimum' };
+  } catch (e) { return { ok: false, out: null, out_raw: null, error: String(e.message).slice(0, 160) }; }
 }

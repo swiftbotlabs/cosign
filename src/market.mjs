@@ -62,3 +62,10 @@ export async function snapshot() {
     pool_tick: pool?.tickCurrent ?? null,
   };
 }
+
+/** Gas price for contract calls in tinybar per gas (mirror /network/fees). Informational: shown to the model and the owner. */
+export async function gasPriceTinybar() {
+  const f = await getJson(`${MIRROR}/api/v1/network/fees`, undefined, 3).catch(() => null);
+  const g = f?.fees?.find((x) => x.transaction_type === 'ContractCall')?.gas;
+  return Number.isFinite(g) && g > 0 && g < 100000 ? g : null;
+}

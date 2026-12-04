@@ -6,22 +6,27 @@
 //   reject <id>           agent withdraws the schedule (admin key) -> HCS
 //   recheck <id>          re-read the ledger for an executed proposal, correct its reconciliation, lift its pause if now ok
 //   allow <sauce>         owner + agent sign a capped SAUCE allowance to the router (needed for sells)
+//   deposit <hbar>        pay HBAR into the treasury from the operating account (a customer payment; nothing leaves the treasury)
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   status                print state
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction } from '@hiero-ledger/sdk';
-import { snapshot, quote, MIRROR, getJson, DEC } from './market.mjs';
+import { snapshot, quote, MIRROR, getJson, DEC, gasPriceTinybar } from './market.mjs';
 import { propose } from './brain.mjs';
 import { checkProposal, policyHash } from './policy.mjs';
-import { LIVE, loadKeys, makeClient, submit, buildScheduledSwap, scheduleBuy, cosign, withdraw, trail, estimateBuyGas, approveRouterAllowance } from './hedera.mjs';
+import { planOptions, trailSummary, SWAP_GAS } from './options.mjs';
+import { LIVE, loadKeys, makeClient, submit, buildScheduledSwap, scheduleBuy, cosign, withdraw, trail, estimateBuyGas, approveRouterAllowance, simulateSwap } from './hedera.mjs';
 import { TransferTransaction } from '@hiero-ledger/sdk';
 import { compare, receivedInTx } from './reconcile.mjs';
 
 const ROOT = new URL('../', import.meta.url);
-const DATA = new URL('data/', ROOT);
-const PROPS = new URL('data/proposals/', ROOT);
+// COSIGN_DATA_DIR: keep a rehearsal's state and records apart from the real ones (default: data/ in the repo)
+const DATA = process.env.COSIGN_DATA_DIR ? pathToFileURL(path.resolve(process.env.COSIGN_DATA_DIR) + '/') : new URL('data/', ROOT);
+const PROPS = new URL('proposals/', DATA);
 fs.mkdirSync(PROPS, { recursive: true });
 const STATE = new URL('state.json', DATA);
 const policy = JSON.parse(fs.readFileSync(new URL('policy.json', ROOT)));
@@ -37,6 +42,14 @@ const keys = loadKeys();
 async function operator() {
   const a = await getJson(`${MIRROR}/api/v1/accounts/${keys.agentEvm}`);
   return a.account;
+}
+
+function offlineProposal(plan) {
+  const o = plan.options.find((x) => x.precheck === 'pass');
+  const base = { reasons: [], policy_rules_cited: ['R9'], max_slippage: 0.01, policy_hash };
+  if (!o) return { model: 'offline stand-in (no model)', proposal: { ...base, action: 'hold', from: 'HBAR', to: 'HBAR', amount: 0, expected_out: 0, max_slippage: 0, reasons: [`SAUCE is ${plan.share_now_pct}% of the treasury and no option passes the policy.`] } };
+  return { model: 'offline stand-in (no model)', proposal: { ...base, action: 'swap', from: o.from, to: o.to, amount: o.amount, expected_out: o.expected_out,
+    reasons: [`SAUCE is ${plan.share_now_pct}% of the treasury; option ${o.id} moves it to ${o.sauce_share_after_pct}%.`] } };
 }
 
 async function treasuryBalances(treasury) {
@@ -88,7 +101,13 @@ async function doPropose(client) {
   const sv = bal.sauce / market.sauce_per_hbar;
   const treasury = { ...bal, value_in_hbar: +(bal.hbar + sv).toFixed(6), sauce_share_pct: +((sv / (bal.hbar + sv)) * 100).toFixed(2), hbar_to_swap_for_target: +(policy.target.sauce_share * (bal.hbar + sv) - sv).toFixed(6) };
   const history = s.history.filter((h) => h.at > Date.now() - 24 * 3600e3);
-  const { proposal, model } = await propose({ policy, policy_hash, market, treasury, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
+  // candidate moves with a live quote for each exact amount, pre-checked by the guard: the model chooses, code does the sums
+  const plan = await planOptions({ policy, policy_hash, treasury: bal, sauce_per_hbar: market.sauce_per_hbar, history, quoteFn: quote, gasPriceTinybar: await gasPriceTinybar() });
+  log('options', plan.direction, JSON.stringify(plan.options.map((o) => [o.id, o.amount, o.expected_out, o.precheck])));
+  // COSIGN_MODEL=offline: a rule-based stand-in (takes the first option that pre-checks, else holds) to rehearse the pipeline
+  // without a model key. Dry runs only, and the record says so; a live run always asks the model.
+  if (process.env.COSIGN_MODEL === 'offline' && LIVE) throw new Error('COSIGN_MODEL=offline is for dry runs only');
+  const { proposal, model } = process.env.COSIGN_MODEL === 'offline' ? offlineProposal(plan) : await propose({ policy, policy_hash, market, treasury, plan, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
   let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
   const pairs = [['HBAR', 'SAUCE'], ['SAUCE', 'HBAR']];
   const okShape = proposal && proposal.action === 'swap' && pairs.some(([a, b]) => proposal.from === a && proposal.to === b) && typeof proposal.amount === 'number' && proposal.amount > 0 && proposal.amount <= 100000;
@@ -99,9 +118,18 @@ async function doPropose(client) {
   const guard = checkProposal(proposal, { policy, quote: q, treasury_hbar: bal.hbar, treasury_sauce: bal.sauce, sauce_per_hbar: market.sauce_per_hbar, history });
   if (guard.ok && proposal.action === 'swap' && !okShape) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'pair or amount not supported' });
   if (guard.ok && proposal.action === 'swap' && proposal.from === 'SAUCE' && !s.allowance_sauce) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'no router allowance for SAUCE yet (owner runs allow)' });
-  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), status: guard.ok ? (proposal.action === 'hold' ? 'hold' : 'awaiting_owner') : 'refused_by_guard', model, market, treasury, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
+  // dress rehearsal: the exact swap, simulated read-only from the treasury's address; a revert or a short output refuses (fail closed)
+  let simulation = null;
+  if (guard.ok && proposal.action === 'swap' && s.treasury) {
+    const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
+    simulation = await simulateSwap({ treasury: s.treasury, proposal, minOutRaw });
+    log('simulation', JSON.stringify(simulation));
+    if (!simulation.ok) guard.ok = false, guard.violations.push({ rule: 'SIM', msg: `simulated swap failed: ${simulation.error}` });
+  }
+  const option = plan.options.find((o) => o.from === proposal?.from && o.amount === proposal?.amount)?.id || null;
+  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), status: guard.ok ? (proposal.action === 'hold' ? 'hold' : 'awaiting_owner') : 'refused_by_guard', model, market, treasury, options: plan, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, chosen_option: option, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
   save(rec); log('proposal', rec.id, rec.status, JSON.stringify(guard.violations));
-  const summary = { id: rec.id, action: proposal?.action, amount: proposal?.amount, from: proposal?.from, to: proposal?.to, expected_out: proposal?.expected_out, model, policy_hash, guard: guard.ok ? 'pass' : guard.violations.map((v) => v.rule) };
+  const summary = trailSummary(rec);
   if (!LIVE) {
     if (guard.ok && proposal.action === 'swap') { const { tx } = await buildScheduledSwap({ client, agentKey: keys.agent, treasury: treasuryId, proposal, liveQuoteRaw: q.out_raw }); log('dry: schedule built offline,', tx.toBytes().length, 'bytes; nothing sent'); }
     return rec;
@@ -109,7 +137,7 @@ async function doPropose(client) {
   rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: guard.ok ? 'proposal' : 'refused', body: summary }));
   if (guard.ok && proposal.action === 'swap') {
     const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
-    const g = proposal.from === 'HBAR' ? await estimateBuyGas({ fromEvm: keys.agentEvm, proposal, minOutRaw }) : { gas: 450_000, estimate: null };
+    const g = proposal.from === 'HBAR' ? await estimateBuyGas({ fromEvm: keys.agentEvm, proposal, minOutRaw }) : { gas: SWAP_GAS.sell, estimate: null };
     log('gas', g.gas, 'estimate', g.estimate);
     const sch = await scheduleBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal, liveQuoteRaw: q.out_raw, gas: g.gas, memo: `Cosign ${rec.id}: ${proposal.amount} ${proposal.from} -> ${proposal.to}` });
     rec.schedule = { id: sch.scheduleId, scheduled_tx: sch.scheduledTxId, tx: sch.tx, min_out_raw: sch.minOutRaw, hashscan: hashscan('schedule', sch.scheduleId) };
@@ -185,6 +213,15 @@ async function main() {
       s.allowance_sauce = amt; writeState(s);
       await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'allowance', body: { token: 'SAUCE', spender: '0.0.1414040 (SaucerSwap V2 router)', amount: amt, signed_by: 'agent + owner' } });
       log('router allowance', amt, 'SAUCE', r.txId);
+    }
+    else if (cmd === 'deposit') {
+      // the business pays money into its treasury (here: from the operating account A). Anyone can pay in; only both keys pay out.
+      const s = readState(); const amt = Number(arg);
+      if (!s.treasury || !(amt > 0 && amt <= 10)) throw new Error('usage: deposit <HBAR 0-10> after setup');
+      const op = client.operatorAccountId.toString();
+      const t = await submit(new TransferTransaction().addHbarTransfer(op, new Hbar(-amt)).addHbarTransfer(s.treasury, new Hbar(amt)), client, 'deposit');
+      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'deposit', body: { from: op, to: s.treasury, hbar: amt, tx: t.txId } });
+      log('deposit', amt, 'HBAR ->', s.treasury, t.txId, 'trail seq', m.seq);
     }
     else if (cmd === 'resume') { const s = readState(); if (LIVE && s.paused) await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'resume', body: { after: s.paused.id } }); s.paused = null; writeState(s); log('resumed'); }
     else throw new Error(`unknown command ${cmd}`);
