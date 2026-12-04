@@ -92,8 +92,10 @@ try {
       if (!done) { ok = false; mark('timeout_waiting_for_ledger'); }
       const err = await page.$eval('#result', (el) => (el.className.includes('result-bad') ? el.textContent : '')).catch(() => '');
       if (err) { ok = false; console.error('page says:', err); }
-      mark('rejected'); await realtime(null, { timeout: 0.8 }); await hold(3);
+      mark('rejected'); await realtime(null, { timeout: 0.8 }); await hold(1.5);
+      // the trail ("Owner rejected") and, under it, "The agent deleted schedule ..." with its HashScan links, in one view
       mark('trail'); await glide('#h-trail'); await hold(4.5);
+      mark('deleted_line'); await glide('#withdrawn', 1.0, 300); await hold(2);
     } else {
       await page.click('#confirm-reject button[value=back]'); await realtime(null, { timeout: 0.4 }); mark('sheet_closed_rehearsal'); await hold(1.5);
     }
