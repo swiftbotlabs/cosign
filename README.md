@@ -31,6 +31,8 @@ Runs (each row is a proposal record in `data/proposals/` and messages on the tra
 | 2026-12-03 19:14 | `p-1796325281064` (gemini-3-flash-preview) | buy 1.026182 HBAR -> SAUCE (SAUCE was 6.55%), said 53.29355 | pass | executed 19:18, got 53.293513 vs 53.29355 expected (0%) | [schedule](https://hashscan.io/testnet/schedule/0.0.11717730), [swap](https://hashscan.io/testnet/transaction/1796325484.678640301), trail #2-#8 |
 | 2026-12-03 20:17 | `p-1796329032589` (gemini-3-flash-preview) | sell 23.73416 SAUCE -> HBAR (SAUCE was 28.55%), said 0.492084 | **refused R7** | nothing scheduled: live quote 0.48909448 | trail #10 |
 | 2026-12-03 20:18 | `p-1796329110811` (openai/gpt-oss-120b) | sell 23.75 SAUCE -> HBAR (SAUCE was 28.55%), said 0.4925 | **refused R7** | nothing scheduled: live quote 0.4894209 | trail #11 |
+| 2026-12-04 03:18 | `p-1796354288008` (gemini-3-flash-preview) | sell 23.745593 SAUCE -> HBAR (SAUCE was 28.55%), said 0.48947135 | pass, option sell-100 | executed 03:18, got 0.48947135 vs 0.48947135 expected (0%) | [schedule](https://hashscan.io/testnet/schedule/0.0.11722585), [swap](https://hashscan.io/testnet/transaction/1796354312.268528158), trail #12-#15 |
+| 2026-12-04 03:50 | `p-1796356226533` (gemini-3-flash-preview) | buy 0.663453 HBAR -> SAUCE (SAUCE was 12.69%), said 31.992779 | pass, option buy-100 | executed 03:51, got 31.992779 vs 31.992779 expected (0%) | [schedule](https://hashscan.io/testnet/schedule/0.0.11722883), [swap](https://hashscan.io/testnet/transaction/1796356262.178439105), trail #17-#20 |
 <!-- runs:end -->
 
 Two honest notes from these runs. The first live reconciliation read 0 SAUCE (it looked at the parent transaction's token list; HTS
