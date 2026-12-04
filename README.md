@@ -29,7 +29,7 @@ executed moves stayed inside R2, R3 and R5; the refused proposals are on the tra
 fails. A copy of the repo with one planted change (the per-move limit cut to 0.5 HBAR in `policy.json`) fails 3 claims.
 `--loop <n>` adds "at least n hourly decisions on the trail" and `--identity` adds the on-chain identity check below.
 
-Result on 2026-12-04 after the sixth hourly cycle, `node scripts/verify-claims.mjs --loop 6 --identity`: **18/18 claims PASS**. The full
+Result on 2026-12-04 after the owner-rejection run, `node scripts/verify-claims.mjs --loop 6 --identity --reject`: **24/24 claims PASS**. The full
 output is pinned below, with every timestamp, id and trail message linked to HashScan, so each claim can be checked by a click. If an
 owner rejection is on the trail, the script also checks it: the schedule was deleted by the agent, never executed, never signed by the
 owner, and the rejection is on the trail (`--reject` requires one).
@@ -307,7 +307,7 @@ Hedera "Smartest DeFi Agent", qualification requirements (quoted from the live p
 
 | Requirement | Evidence |
 |---|---|
-| "An AI agent that decides on and executes at least one DeFi action on Hedera testnet or mainnet, such as a trade, order, deposit, repayment or vote." | Three model-chosen swaps executed on SaucerSwap V2 after the owner's co-sign: [buy 3 Dec](https://hashscan.io/testnet/transaction/1796325484.678640301), [sell 4 Dec](https://hashscan.io/testnet/transaction/1796354312.268528158), [buy 4 Dec](https://hashscan.io/testnet/transaction/1796356262.178439105); `node scripts/verify-claims.mjs` |
+| "An AI agent that decides on and executes at least one DeFi action on Hedera testnet or mainnet, such as a trade, order, deposit, repayment or vote." | Four model-chosen swaps executed on SaucerSwap V2 after the owner's co-sign: [buy 3 Dec](https://hashscan.io/testnet/transaction/1796325484.678640301), [sell 4 Dec](https://hashscan.io/testnet/transaction/1796354312.268528158), [buy 4 Dec](https://hashscan.io/testnet/transaction/1796356262.178439105), [buy 4 Dec, after the rejection run](https://hashscan.io/testnet/transaction/1796383758.240588902); one more proposal [rejected by the owner and deleted](https://hashscan.io/testnet/schedule/0.0.11727769); `node scripts/verify-claims.mjs` |
 | "Public GitHub repo with a README covering setup, architecture and how the agent makes its decisions." | This file: [Setup](#setup), [Architecture](#architecture), [How the agent decides](#how-the-agent-decides) |
 | "Demo video of five minutes or less showing the agent making a decision and acting on it." | [youtu.be/xkeBX_gTF8A](https://youtu.be/xkeBX_gTF8A) (4:30): the first 15 seconds show the owner co-signing on a phone and the executed swap on HashScan; later segments show a guard refusal and the owner rejecting a proposal (schedule deleted, never executed) |
 
@@ -334,10 +334,10 @@ once signed."
   by field. Even a proposal that passed the guard can only be scheduled; the network runs it only with the owner's key, because the
   key is on the treasury account (claim 1 of `verify-claims`). `scheduleBuy` also stops if a schedule ever executes on the agent's key
   alone.
-- **Only three trades?** The policy allows at most 2 HBAR per move, 5 HBAR a day and one move per 30 minutes, and acts only outside a
+- **Only four trades?** The policy allows at most 2 HBAR per move, 5 HBAR a day and one move per 30 minutes, and acts only outside a
   15-25% band, so most hours the right decision is to hold. Since the hourly loop started, every hold is on the trail.
 - **Are the numbers real?** `verify-claims` recomputes each swap's output from the router's return value on the mirror node and
-  checks the HBAR leg against the ledger's transfer list. Testnet gas is large next to these small moves (0.76 to 1.99 HBAR per swap),
+  checks the HBAR leg against the ledger's transfer list. Testnet gas is large next to these small moves (0.76 to 1.99 HBAR per swap, whatever the size of the move),
   and the trail and the page show it.
 
 ## Limits, plainly
