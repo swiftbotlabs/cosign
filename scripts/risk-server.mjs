@@ -15,6 +15,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { MIRROR, getJson } from '../src/market.mjs';
 import { createGate, checkSignalMsg } from '../src/x402.mjs';
+import { createGateV2, X402_V2, NETWORK_V2 } from '../src/x402v2.mjs';
+import { HTTPFacilitatorClient } from '@x402/core/http';
 
 const HOST = process.env.COSIGN_RISK_HOST || '127.0.0.1';
 const PORT = Number(process.env.COSIGN_RISK_PORT || 8891);
@@ -57,10 +59,25 @@ const mirror = {
   async signalAt(seq) { const r = await mirrorFetch(`/api/v1/topics/${cfg.topic}/messages/${Number(seq)}`); return r.status === 200 ? r.body : null; },
 };
 const resource = process.env.COSIGN_RISK_PUBLIC_URL || `http://${HOST}:${PORT}/signal`;
-const gate = createGate({ cfg, mirror, store, resource });
+// COSIGN_X402=2: standard x402 v2 (exact, hedera:testnet), verified and settled by an x402 facilitator (COSIGN_X402_FACILITATOR, default the
+// public blocky402 testnet facilitator); its fee payer comes from its own /supported list. Otherwise the x402-style v1 gate (mirror node only).
+const V2 = process.env.COSIGN_X402 === '2';
+let gate;
+if (V2) {
+  const facUrl = process.env.COSIGN_X402_FACILITATOR || 'https://api.testnet.blocky402.com';
+  const facilitator = new HTTPFacilitatorClient({ url: facUrl, timeoutMs: 60000 });
+  const kind = ((await facilitator.getSupported()).kinds || []).find((k) => k.x402Version === X402_V2 && k.scheme === 'exact' && k.network === NETWORK_V2);
+  if (!kind?.extra?.feePayer) { line(`facilitator ${facUrl} offers no x402 v2 exact ${NETWORK_V2}: refusing to start`); process.exit(1); }
+  line(`x402 v2 via facilitator ${facUrl} fee payer ${kind.extra.feePayer}`);
+  gate = createGateV2({ cfg, feePayer: kind.extra.feePayer, facilitator, mirror, store, resource });
+} else gate = createGate({ cfg, mirror, store, resource });
 
 // Behind a local tunnel or proxy every client arrives from 127.0.0.1: with COSIGN_RISK_TRUST_PROXY=1 (and only for loopback peers) the
 // client address is taken from CF-Connecting-IP or the first X-Forwarded-For entry, so the per-client limits still apply.
+// v2 gate has no limiter of its own: 30 requests per minute per client here
+const bucketsV2 = new Map();
+const limitedV2 = (ip) => { const t = Date.now(), b = bucketsV2.get(ip) || { n: 0, at: t }; if (t - b.at > 60000) { b.n = 0; b.at = t; } b.n++; bucketsV2.delete(ip); bucketsV2.set(ip, b);
+  while (bucketsV2.size > 10000) bucketsV2.delete(bucketsV2.keys().next().value); return b.n > 30; };
 const TRUST_PROXY = process.env.COSIGN_RISK_TRUST_PROXY === '1';
 const clientIp = (req) => {
   const peer = req.socket.remoteAddress || '?';
@@ -71,10 +88,11 @@ const clientIp = (req) => {
 };
 const server = http.createServer(async (req, res) => {
   const ip = clientIp(req);
+  if (V2 && limitedV2(ip)) { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' }); res.end('{"error":"rate limited"}'); return; }
   const out = await gate.handle({ method: req.method, path: req.url, headers: req.headers, ip });
   res.writeHead(out.status, out.headers); res.end(JSON.stringify(out.body));
   const who = createHash('sha256').update(ip).digest('hex').slice(0, 8);
-  line(`req ${req.method} ${String(req.url).slice(0, 40)} -> ${out.status}${req.headers['x-payment'] ? ' paid-attempt' : ''} ${out.status >= 400 && out.body?.error ? `"${String(out.body.error).slice(0, 80)}"` : ''} client=${who}`);
+  line(`req ${req.method} ${String(req.url).slice(0, 40)} -> ${out.status}${req.headers['x-payment'] || req.headers['payment-signature'] ? ' paid-attempt' : ''} ${out.status >= 400 && out.body?.error ? `"${String(out.body.error).slice(0, 80)}"` : ''} client=${who}`);
 });
 server.requestTimeout = 30_000; server.headersTimeout = 10_000; server.maxHeadersCount = 50;
 server.listen(PORT, HOST, () => line(`listening http://${HOST}:${PORT} risk=${cfg.account} topic=${cfg.topic} resource=${resource} used=${Object.keys(used).length}`));
@@ -88,7 +106,7 @@ async function check() {
     const m = await mirror.newestSignal();
     const c = checkSignalMsg(m, cfg, Date.now(), 24 * 60); // a stale signal is reported, not fatal (the 402 path answers 503 then)
     if (!c.ok) throw new Error(c.why);
-    fails = 0; line(`check rc=0 newest=${cfg.topic}#${c.seq} age_min=${c.age_min} pending=${gate.pendingCount()} used=${Object.keys(used).length}`);
+    fails = 0; line(`check rc=0 newest=${cfg.topic}#${c.seq} age_min=${c.age_min} pending=${gate.pendingCount ? gate.pendingCount() : 0} used=${Object.keys(used).length}`);
   } catch (e) {
     fails++; line(`check rc=1 fails=${fails}${fails >= MAX_FAILS ? ' ALERT' : ''} why="${String(e.message).replace(/["\n]/g, ' ').slice(0, 120)}"`);
     if (fails >= MAX_FAILS) { server.close(); process.exit(1); }

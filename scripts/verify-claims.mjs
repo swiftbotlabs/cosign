@@ -26,7 +26,7 @@ import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
 import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
 import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
-import { checkX402Payment, checkCustomerDeposit } from '../src/claims-r5.mjs';
+import { checkX402Payment, checkX402v2Payment, checkCustomerDeposit } from '../src/claims-r5.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
@@ -40,7 +40,7 @@ const policyV2 = JSON.parse(fs.readFileSync(new URL('../policy-v2.json', import.
 const KNOWN = { [PH]: 'policy.json', [policyHash(policyV2)]: 'policy-v2.json' };
 const POLICIES = { [PH]: policy, [policyHash(policyV2)]: policyV2 };
 const needN = (k) => { const v = opt(k); if (v == null) return null; const n = Number(v); if (!(Number.isInteger(n) && n >= 1 && n <= 1000)) { console.error(`usage: ${k} <1-1000>`); process.exit(2); } return n; };
-const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk'), X402_MIN = needN('--x402'), CUST_MIN = needN('--customer');
+const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk'), X402_MIN = needN('--x402'), X402V2_MIN = needN('--x402v2'), CUST_MIN = needN('--customer');
 const results = [];
 const DECISION_TYPES = ['proposal', 'refused', 'hold'];
 const out = [];
@@ -261,7 +261,7 @@ if (OVR_MIN != null) claim(ovrOk >= OVR_MIN, `At least ${OVR_MIN} decision(s) wh
 
 const paid = msgs.filter((m) => DECISION_TYPES.includes(m.body?.type) && m.body.paid);
 const regMsg = msgs.filter((m) => m.body?.type === 'risk-agent').at(-1);
-let riskOk = 0, x402Ok = 0;
+let riskOk = 0, x402Ok = 0, x402v2Ok = 0;
 if (paid.length || regMsg || RISK_MIN != null || X402_MIN != null) {
   const reg = regMsg?.body || null;
   const riskMsgs = new Map();
@@ -275,21 +275,24 @@ if (paid.length || regMsg || RISK_MIN != null || X402_MIN != null) {
       url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
     }
   }
-  const seenSeq = new Set();
+  const seenSeq = new Set(), seenTx = new Set();
   for (const d of paid) {
     const pid = mirrorTxId(d.body.paid);
     const pay = pid ? (await getJson(`${MIRROR}/api/v1/transactions/${pid}`).catch(() => ({}))).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') || null : null;
     const seq = Number((/@(\d+)$/.exec(String(d.body.sig?.risk || '')) || [])[1]);
     const viaX = d.body.x402 != null;
-    const c = (viaX ? checkX402Payment : checkRiskPayment)({ decision: d, pay, signal: riskMsgs.get(seq) || null, reg, ids: { agent: COSIGN.agent } });
-    const dup = seenSeq.has(seq); seenSeq.add(seq);
-    if (c.ok && !dup) { riskOk++; if (viaX) x402Ok++; }
+    const v2 = d.body.x402 === 'v2';
+    const dupTx = seenTx.has(pid); seenTx.add(pid);
+    const c = (v2 ? checkX402v2Payment : viaX ? checkX402Payment : checkRiskPayment)({ decision: d, pay, signal: riskMsgs.get(seq) || null, reg, ids: { agent: COSIGN.agent } });
+    const dup = seenSeq.has(seq) || dupTx; seenSeq.add(seq);
+    if (c.ok && !dup) { riskOk++; if (viaX) x402Ok++; if (v2) x402v2Ok++; }
     const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
-    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once${viaX ? ', with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)' : ''}`,
+    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once${v2 ? ', with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price' : viaX ? ', with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)' : ''}`,
       `signal ${safe(d.body.sig?.risk)} on ${reg ? TOP(reg.topic) : 'unregistered topic'}; payment ${pay ? L(`${(pay.transfers || []).find((x) => x.account === reg?.account)?.amount / 1e8} HBAR`, `https://hashscan.io/testnet/transaction/${pay.consensus_timestamp}`) : 'not found'} ${pay ? T(pay.consensus_timestamp) : ''}; decision ${S(d.seq)}${dup ? '; DUPLICATE payment for the same signal' : ''}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
   }
 }
 if (RISK_MIN != null) claim(riskOk >= RISK_MIN, `At least ${RISK_MIN} risk-agent signal(s) used, verified and paid`, `${riskOk}`);
+if (X402V2_MIN != null) claim(x402v2Ok >= X402V2_MIN, `At least ${X402V2_MIN} risk signal(s) paid with standard x402 v2 (exact, hedera:testnet), settled by an x402 facilitator`, `${x402v2Ok}`);
 if (X402_MIN != null) claim(x402Ok >= X402_MIN, `At least ${X402_MIN} risk signal(s) paid with an x402-style payment (nonce-bound memo)`, `${x402Ok}`);
 
 // 7d deposits paid by the separate customer account (round 5)

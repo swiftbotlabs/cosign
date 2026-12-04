@@ -2,6 +2,7 @@
 // a risk signal paid over the x402-style endpoint, and a deposit paid by the separate customer account.
 import { parseX402Memo } from './x402.mjs';
 import { checkRiskPayment } from './claims-v2.mjs';
+import { checkSettledV2 } from './x402v2.mjs';
 
 const b64 = (s) => { try { return Buffer.from(String(s || ''), 'base64').toString('utf8'); } catch { return ''; } };
 
@@ -44,4 +45,26 @@ export function checkCustomerDeposit({ msg, tx, account, ids, agentKey, ownerKey
     ['the deposit reached consensus before its trail message', !!(tx && Number(tx.consensus_timestamp) < Number(msg?.ts))],
   ];
   return { ok: checks.every(([, ok]) => ok), checks };
+}
+
+/** Fee payers of the x402 facilitators Cosign accepts (blocky402 testnet, from its /supported list on 2026-12-04). */
+export const X402_FEE_PAYERS = ['0.0.7162784'];
+/**
+ * A decision that paid for its risk signal over standard x402 v2 (body.x402 === 'v2'): the signal checks of checkRiskPayment, plus the
+ * settled transfer on the ledger: submitted by a known facilitator fee payer, the agent debited exactly the price (the facilitator paid the
+ * fee), the risk agent credited exactly the price, SUCCESS, reached consensus before the decision. v2 carries no memo: the decision names
+ * the transaction (body.paid) and verify-claims refuses one transaction cited twice.
+ */
+export function checkX402v2Payment({ decision, pay, signal, reg, ids, feePayers = X402_FEE_PAYERS }) {
+  const base = checkRiskPayment({ decision, pay, signal, reg, ids });
+  const fp = String(pay?.transaction_id || '').split('-')[0];
+  const led = pay ? checkSettledV2({ transactions: [pay] }, { payer: ids.agent, payTo: reg?.account, feePayer: fp, amount: Math.round((reg?.price_hbar ?? 0.01) * 1e8) }) : { ok: false, why: 'not found' };
+  const checks = [
+    ...base.checks.slice(0, 3),
+    ['the decision says it paid over x402 v2', decision?.body?.x402 === 'v2'],
+    ['the payment was submitted by a known x402 facilitator fee payer', feePayers.includes(fp)],
+    [`the settled transfer: agent -> risk agent, exactly the price, fee paid by the facilitator (${led.ok ? 'ok' : led.why})`, led.ok],
+    ['the payment reached consensus before the decision', !!(pay && Number(pay.consensus_timestamp) < Number(decision?.ts))],
+  ];
+  return { ok: checks.every(([, ok]) => ok), checks, seq: base.seq };
 }

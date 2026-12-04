@@ -37,6 +37,7 @@ import { buyGasLimit } from './fees.mjs';
 import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas, settleTx, findRepayments, repayMemo } from './autonomy.mjs';
 import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR, RISK_VALID_MIN } from './risk.mjs';
 import { fetchSignalX402, checkSignalMsg, buildX402Transfer } from './x402.mjs';
+import { fetchSignalX402v2, cosignHederaSigner, checkSettledV2, mirrorIdV2 } from './x402v2.mjs';
 import { readCustomerSecret, buildCustomerDeposit, createCustomer, customerClient } from './customer.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -229,7 +230,22 @@ async function readRiskX402({ client, agentId, pay }) {
     if (!t.ok) return { ok: false, why: t.why };
     return t.seq === seq ? { ok: true } : { ok: false, why: `server sells #${seq}, the newest verified signal is #${t.seq}` };
   };
-  const r = await fetchSignalX402({ url, cfg, pay: payFn, payer: agentId, alreadyPaid: (k) => (readState().risk_paid || []).includes(k), onLedger, beforePay, log });
+  const alreadyPaid = (k) => (readState().risk_paid || []).includes(k);
+  // COSIGN_X402=2: standard x402 v2 (exact, hedera:testnet) settled by the server's facilitator; the agent key signs one transfer, the
+  // facilitator's fee payer submits it. The ledger read (settledV2) is what proves a payment, never the server's receipt alone.
+  const r = process.env.COSIGN_X402 === '2'
+    ? await fetchSignalX402v2({ url, cfg, alreadyPaid, onLedger, beforePay, log, settled: settledV2,
+      signer: LIVE && pay ? cosignHederaSigner({ accountId: agentId, privateKey: keys.agent, client }) : null,
+      markPaid: (topicSeq) => { const st = readState(); st.risk_paid = [...(st.risk_paid || []), topicSeq].slice(-500); writeState(st); } })
+    : await fetchSignalX402({ url, cfg, pay: payFn, payer: agentId, alreadyPaid, onLedger, beforePay, log });
+  async function settledV2(txId) {
+    for (let i = 0; i < 10; i++) { // the mirror node trails consensus by a few seconds
+      const b = await getJson(`${MIRROR}/api/v1/transactions/${mirrorIdV2(txId)}`, undefined, 2).catch(() => null);
+      if (b?.transactions?.length) return checkSettledV2(b, { payer: agentId, payTo: cfg.account, feePayer: txId.split('@')[0] });
+      await new Promise((ok) => setTimeout(ok, 3000));
+    }
+    return { ok: false, why: 'payment not on the mirror node after 30 s' };
+  }
   if (r.ok) { log('x402: signal', r.x402.topicSeq, 'paid', r.x402.tx, 'and delivered'); return r; }
   log('x402:', r.why);
   if (r.paid) {
@@ -336,8 +352,14 @@ async function doProposeV2(client, opts = {}) {
   if (risk?.ok && risk.x402?.tx) {
     // paid over x402 while reading the signal: that transfer is this signal's payment (its memo names the signal and the nonce)
     const via = risk.x402.delivered === false ? 'x402 payment; signal read from the topic' : 'x402';
-    rec.risk_payment = { tx: risk.x402.tx, hbar: RISK_PRICE_HBAR, memo: risk.x402.memo, signal: risk.x402.topicSeq, via, nonce: risk.x402.nonce };
-    rec.v2.paid = risk.x402.tx; if (risk.x402.delivered !== false) rec.v2.x402 = risk.x402.nonce;
+    if (risk.x402.version === 2) {
+      // x402 v2: no memo or nonce on chain; the decision names the settled transaction and the fee payer that submitted it
+      rec.risk_payment = { tx: risk.x402.tx, hbar: RISK_PRICE_HBAR, signal: risk.x402.topicSeq, via: `x402 v2 exact hedera:testnet, facilitator fee payer ${risk.x402.feePayer}` };
+      rec.v2.paid = risk.x402.tx; rec.v2.x402 = 'v2';
+    } else {
+      rec.risk_payment = { tx: risk.x402.tx, hbar: RISK_PRICE_HBAR, memo: risk.x402.memo, signal: risk.x402.topicSeq, via, nonce: risk.x402.nonce };
+      rec.v2.paid = risk.x402.tx; if (risk.x402.delivered !== false) rec.v2.x402 = risk.x402.nonce;
+    }
   } else if (risk?.ok && !(readState().risk_paid || []).includes(`${risk.topic}#${risk.seq}`)) {
     const s = readState(); // fresh: reading the inputs may have written state
     const memo = riskPaymentMemo(risk.topic, risk.seq);
