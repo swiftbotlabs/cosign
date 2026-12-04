@@ -2,15 +2,47 @@
 
 **A DeFi treasury agent on Hedera that can propose a move but can never make one alone.**
 
-The treasury account's key is a 2-of-2 threshold key: the agent holds one key, the owner holds the other. The agent reads live
-SaucerSwap data, decides whether to rebalance and why, checks its own proposal against a written policy in plain code, rehearses
-the exact swap read-only, and wraps it in a scheduled transaction that it signs. The swap runs only when the owner co-signs on a
-phone page that shows the reasons, the live quote and every policy rule. Every step goes to an HCS topic, and after the swap the
-agent checks what the ledger says happened against what it said would happen, pausing itself if they differ.
+The treasury account's key is a 2-of-2 threshold key: the agent holds one key, the owner holds the other. Every hour the agent reads
+live SaucerSwap data, decides whether to rebalance or hold and says why, checks its own proposal against a written policy in plain
+code, rehearses the exact swap read-only, and wraps it in a scheduled transaction that it signs. The swap runs only when the owner
+co-signs on a phone page that shows the reasons, the live quote and every policy rule. Every decision, including each hold and each
+refusal, goes to an HCS topic, and after a swap the agent checks what the ledger says happened against what it said would happen,
+pausing itself if they differ.
 
-Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from Scratch track.
+Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from Scratch track: the first commit is
+`42d715720ae24ae0c1a31ce241232628e90472fa` (2026-12-03 17:13:13 UTC; the hackathon started 17:00 UTC).
 
 <p align="center"><img src="web/shots/real-executed-390.png" width="300" alt="The owner's page for a real executed proposal: the model's reasons, 9 of 9 policy rules passing, the numbers, the reconciliation and the HCS trail"></p>
+
+## Check it yourself: one command, no keys
+
+```bash
+npm ci --ignore-scripts && node scripts/verify-claims.mjs
+```
+
+It reads only the public testnet mirror node and prints PASS or FAIL for each claim with the numbers it recomputed: the treasury's
+key is threshold 2 of 2 (agent + owner); only the agent key posts to the trail and its sequence has no gaps; the policy in this repo
+hashes to the hash published as trail message #1, and every decision cites it; each schedule was signed by the agent at creation and
+executed in the same consensus second as the owner's signature; each swap was paid by and paid to the treasury on the SaucerSwap V2
+router, with the HBAR leg matching the ledger's own transfer list; each reconciliation matches the amount the ledger shows; the
+executed moves stayed inside R2, R3 and R5; the refused proposals are on the trail and were never scheduled. Exit code 1 if any claim
+fails. A copy of the repo with one planted change (the per-move limit cut to 0.5 HBAR in `policy.json`) fails 3 claims.
+`--loop <n>` adds "at least n hourly decisions on the trail" and `--identity` adds the on-chain identity check below.
+
+Result on 2026-12-04: 16 of 16 claims PASS. [AFTER-RUN: re-run with `--loop <n> --identity` and paste the last line here.]
+
+## What this shows that most agent demos don't
+
+- **A refusal on the record.** On 3 Dec two models proposed a sell whose expected output was 0.6% above the live quote; the guard
+  (plain code, rule R7, 0.5% tolerance) refused both, nothing was scheduled, and both refusals are public trail messages
+  ([#10, #11](https://hashscan.io/testnet/topic/0.0.11717630)). The fix went into the code that prices options, not into the rule.
+- **A human key the model cannot bypass.** The owner's key is part of the treasury's key on the ledger, not a check in our code.
+  On HashScan each executed schedule shows the agent's signature at creation and the owner's at the moment of execution.
+- **Reconciliation against the ledger, including our own mistake.** After each swap the agent reads what actually arrived and pauses
+  itself if it is more than 1% off. Its first reading was wrong (0 SAUCE, trail #5), so it paused (#6); the reader was fixed, and the
+  recheck (#7) and the resume (#8) sit next to the mistake on the same append-only topic.
+- **It keeps deciding when there is nothing to do.** The hourly loop posts each hold with its reasons and the allocation it saw, so the
+  idle hours are on the record too, with spending caps in code.
 
 ## What is on chain (Hedera testnet)
 
@@ -21,6 +53,7 @@ Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from S
 | Agent / operator account | `0.0.11689387` | [account](https://hashscan.io/testnet/account/0.0.11689387) |
 | SaucerSwap V2 SwapRouter / QuoterV2 | `0.0.1414040` / `0.0.1390002` | pool WHBAR/SAUCE, fee 0.30% |
 | Policy in force (sha256 of `policy.json`, posted as trail message #1) | `704bceae…aac6ea` | [trail #1](https://hashscan.io/testnet/topic/0.0.11717630) |
+| Agent identity (HCS-14 UAID in an HCS-11 profile, HCS-1 topic) | [AFTER-RUN: `0.0.<x>`] | [see below](#agent-identity-on-chain-hcs-14) |
 
 Runs (each row is a proposal record in `data/proposals/` and messages on the trail):
 
@@ -40,6 +73,52 @@ moves made inside a contract are child records), so the agent paused itself as d
 the contract result, the recheck found 0.000% deviation and lifted the pause (#7, #8). The two refused sells are why the agent now
 gets its numbers from code (see step 2 below): the model had priced a sell at the marginal rate of a 1 HBAR buy, which ignores the
 second 0.30% pool fee and price impact. The guard caught it both times; nothing was scheduled.
+
+## It runs on its own: one decision an hour
+
+`scripts/loop.mjs` runs one decision cycle; a systemd user timer (`ops/cosign-loop.timer`) starts it every 60 minutes.
+
+1. Read the operator balance and any proposal still waiting for the owner.
+2. If nothing blocks it: live quotes and treasury balances, then options in code, then the model picks one option or holds, then the
+   guard, then the dress rehearsal (the same pipeline as `src/agent.mjs propose`).
+3. The decision goes on the trail: `hold` (with the reasons and the SAUCE share it saw), `refused` (with the rule), or `proposal`.
+   A hold costs one HCS message.
+4. A proposal that passes is scheduled (agent signs 1 of 2) and waits for the owner. If the owner has not co-signed within
+   30 minutes, the next cycle withdraws it (ScheduleDelete; the agent is the schedule's admin) and posts `expired`, so a stale quote
+   never executes later.
+
+Caps, in code (`src/loop.mjs`, 10 tests in `test/loop.test.mjs`): at most 2 schedules in 24 hours (past the cap a passing proposal is
+posted with `scheduled: false` and the reason); no schedule while the operator account holds under 3 HBAR (a ScheduleCreate costs
+it about 2 HBAR); nothing sent below 0.5 HBAR; at most 36 trail posts in 24 hours; no cycle while the agent is paused or a proposal is
+waiting for the owner; one cycle at a time (lock file) and 10 minutes at most. Each cycle writes one log line:
+
+```
+2026-12-04T04:07:18.822Z rc=0 mode=dry decision=hold id=p-1796357242820 sauce_share=21.82% hcs_seq=- operator_hbar=1.909 schedules_24h=0/2 posts_24h=0/36 fails=0 why="SAUCE is 21.82% of the treasury and no option passes the policy."
+```
+
+(That line is a dry run: nothing sent.) [AFTER-RUN: live since <start UTC>: <n> cycles, <holds> holds, trail #<a>-#<b>; last log line.]
+
+## Agent identity on chain (HCS-14)
+
+The agent has a Universal Agent ID in the [HCS-14](https://hol.org/docs/standards/hcs-14) AID form:
+
+```
+uaid:aid:7MDVeTq6xihvGsXa4RxJdAhgXxzagcpfVdo8QTACj3jt5rPG7ypwrkScXNRN72bZxW;uid=0;registry=self;proto=rest;nativeId=hedera:testnet:0.0.11689387
+```
+
+It is SHA-384 over the canonical JSON of six public inputs (`registry` self, `name` Cosign, `version` 0.1.0, `protocol` rest,
+`nativeId` hedera:testnet:0.0.11689387, `skills` [9, 10, 18]), Base58-encoded, so anyone can re-derive it (`src/identity.mjs`,
+8 tests in `test/identity.test.mjs`). `scripts/identity.mjs` publishes it in an [HCS-11](https://hol.org/docs/standards/hcs-11)
+AI-agent profile stored per [HCS-1](https://hol.org/docs/standards/hcs-1): zstd-compressed, the file's SHA-256 in the topic memo,
+a submit key and no admin key, so it can never be changed. The agent account's memo then points to it (`hcs-11:hcs://1/<topic>`),
+and the profile names the treasury, the trail topic and the policy hash. The registration is also posted on the trail as `identity`.
+The owner page shows the identity in its footer.
+
+[AFTER-RUN: profile topic `0.0.<x>` (HashScan link), account memo, trail message #<n>.] Check: `node scripts/identity.mjs --check`.
+
+Plainly: `protocol` is `rest` because the agent's only interface is the owner page's HTTP API (`server.mjs`); it runs no HCS-10
+inbound or outbound topics. The HCS-14 text gives no worked hash example, so the tests pin our reading of it: compact JSON with
+keys in alphabetical order, the Bitcoin Base58 alphabet.
 
 ## Architecture
 
@@ -116,9 +195,9 @@ the gas price for contract calls. Testnet price candles are often junk, so 7-day
    expected output and the minimum. Off by more than 1% or under the minimum: the agent posts `pause` and refuses to propose until
    a recheck clears it or the owner resumes.
 
-**The HCS trail** (`0.0.11717630`, only the agent key can post): `policy` (hash, treasury, threshold), `proposal` / `refused` (move,
-expected out, live quote, option, simulated out, model, guard verdict, reasons), `scheduled`, `approval`, `reject`, `reconciliation`,
-`pause`, `resume`, `allowance`, `deposit`. Each message is JSON under 1024 bytes. Read it back with
+**The HCS trail** (`0.0.11717630`, only the agent key can post): `policy` (hash, treasury, threshold), `proposal` / `refused` / `hold`
+(move, expected out, live quote, option, simulated out, model, guard verdict, reasons, SAUCE share, `by: loop` for the hourly
+loop), `scheduled`, `approval`, `reject`, `expired`, `reconciliation`, `pause`, `resume`, `allowance`, `deposit`, `identity`. Each message is JSON under 1024 bytes. Read it back with
 `node scripts/trail.mjs 0.0.11717630`.
 
 **Why a compromised model can't drain it.** The worst a wrong or prompt-injected model can do is propose something the guard refuses,
@@ -131,14 +210,19 @@ Node 22+. Nothing below sends a transaction unless `COSIGN_LIVE=1`.
 
 ```bash
 npm ci --ignore-scripts
-npm test                                    # 62 tests: guard, options, scheduler, reconciliation, server (no network sends)
+npm test                                    # 84 tests: guard, options, loop caps, identity, key decoding, scheduler, reconciliation, server
+node scripts/verify-claims.mjs              # read-only: every claim above checked against the mirror node (no keys)
 node src/agent.mjs propose                  # dry: live market + options + model + guard + rehearsal; the schedule is built and signed offline
+node scripts/loop.mjs                       # dry: one hourly cycle (log and state under <loop dir>/dry/); nothing sent
+node scripts/identity.mjs                   # dry: the HCS-11 profile, the UAID and the HCS-1 chunks; nothing sent
 node server.mjs                             # owner page on http://localhost:8891 (approve/reject refuse unless COSIGN_LIVE=1)
 
 COSIGN_LIVE=1 node src/agent.mjs setup      # testnet: 2-of-2 treasury + HCS topic + policy hash (or --treasury=<id> to reuse one)
 COSIGN_LIVE=1 node src/agent.mjs allow 100  # both keys: capped SAUCE allowance to the router (needed for sells)
 COSIGN_LIVE=1 node src/agent.mjs propose    # proposal on the trail, swap scheduled and signed by the agent
 COSIGN_LIVE=1 node server.mjs               # owner approves on the page -> ScheduleSign -> swap -> reconciliation
+COSIGN_LIVE=1 node scripts/identity.mjs     # publish the agent's HCS-11 profile + UAID, point the account memo at it (resume-safe)
+cp ops/cosign-loop.* ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now cosign-loop.timer
 node scripts/show.mjs --last                # one record with HashScan links
 node scripts/trail.mjs                      # the decision trail, read back from the mirror node
 ```
@@ -147,17 +231,44 @@ Keys are read from an env file (`HEDERA_ENV_FILE`): `HEDERA_TESTNET_KEY_A` (agen
 Model keys: `GEMINI_API_KEY`, `GROQ_API_KEY`. `COSIGN_DATA_DIR` keeps a rehearsal's records apart; `COSIGN_MODEL=offline` swaps the
 model for a rule-based stand-in in dry runs only (refused when live, and the record says so).
 
-## How the judging checklist maps to this repo
+## How the prize checklist maps to this repo
 
-| Hedera "Smartest DeFi Agent" asks for | Where it is shown |
+Hedera "Smartest DeFi Agent", qualification requirements (quoted from the live prize page):
+
+| Requirement | Evidence |
 |---|---|
-| An AI agent decides on and executes a DeFi action on testnet | `p-1796325281064`: the model chose the buy, the swap executed on SaucerSwap V2 ([swap](https://hashscan.io/testnet/transaction/1796325484.678640301)); runs table above |
-| README with setup, architecture, how the agent decides | this file: Setup, Architecture, How the agent decides |
-| Video of 5 minutes or less showing a decision and the action | linked on the submission page |
-| Reacts to live data | live QuoterV2 quotes per exact amount, pool state and balances each cycle; the guard re-quotes before scheduling (`src/market.mjs`, `src/options.mjs`) |
-| Guardrails: spending limits, human approval for large moves | R2-R6 limits in code + 2-of-2 threshold key: every move needs the owner (`policy.json`, treasury key on HashScan) |
-| Useful decision audit trail on HCS | topic `0.0.11717630`: policy hash, every proposal and refusal with its guard verdict (and, from 12-04, the live quote and the model's reasons), schedule, approval, reconciliation, pause/resume |
-| Multiple agents, x402, ERC-8004 / HCS-14 identity | not built (see Limits) |
+| "An AI agent that decides on and executes at least one DeFi action on Hedera testnet or mainnet, such as a trade, order, deposit, repayment or vote." | Three model-chosen swaps executed on SaucerSwap V2 after the owner's co-sign: [buy 3 Dec](https://hashscan.io/testnet/transaction/1796325484.678640301), [sell 4 Dec](https://hashscan.io/testnet/transaction/1796354312.268528158), [buy 4 Dec](https://hashscan.io/testnet/transaction/1796356262.178439105); `node scripts/verify-claims.mjs` |
+| "Public GitHub repo with a README covering setup, architecture and how the agent makes its decisions." | This file: [Setup](#setup), [Architecture](#architecture), [How the agent decides](#how-the-agent-decides) |
+| "Demo video of five minutes or less showing the agent making a decision and acting on it." | [AFTER-RUN: video link] (under 5 minutes): the owner's co-sign and the execution on HashScan in the first 15 seconds, a guard refusal right after |
+
+Extra points:
+
+| Extra point | Here |
+|---|---|
+| "Reacts to live data such as oracle prices, news or onchain events" | Each cycle: a live QuoterV2 quote for every candidate amount, pool state, treasury balances and HBAR/USD from the mirror node; the guard re-quotes before scheduling. The 4 Dec buy reacted to an on-chain deposit (trail #16 -> #17). |
+| "Guardrails like spending limits or human approval for large moves" | R2-R7 and R9 in code (`src/policy.mjs`, planted bad proposals in `test/`), plus R8: the owner co-signs **every** move, enforced by the 2-of-2 key on the ledger; loop caps in `src/loop.mjs` |
+| "Useful decision audit trail on HCS" | [Topic 0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): policy hash, every proposal, hold and refusal with the model's reasons and the guard's verdict, schedule, approval, reconciliation, pause and resume; `node scripts/trail.mjs` reads it back |
+| "On-chain agent identity using ERC-8004 or HCS-14" | HCS-14 UAID in an HCS-11 profile on the agent account ([above](#agent-identity-on-chain-hcs-14)) |
+| "Multiple agents coordinating or competing" | not built |
+| "Pays for its own data via x402" | not built: all data is free public mirror-node and SaucerSwap reads |
+
+The prize page's own idea list includes this design: "Treasury agent. Proposes moves for a multisig to approve, then executes them
+once signed."
+
+## Questions a sceptic would ask
+
+- **Does the model really decide anything?** It decides whether to act, which of the priced options to take and why, or to hold. It
+  does not invent prices: on 3 Dec it did, and was wrong by 0.6%, and the guard refused it (trail #10, #11). The options and the
+  refusals are in each proposal record and on the trail.
+- **Can a prompt-injected model drain the treasury?** No. The model holds no key and only fills a JSON schema the guard checks field
+  by field. Even a proposal that passed the guard can only be scheduled; the network runs it only with the owner's key, because the
+  key is on the treasury account (claim 1 of `verify-claims`). `scheduleBuy` also stops if a schedule ever executes on the agent's key
+  alone.
+- **Only three trades?** The policy allows at most 2 HBAR per move, 5 HBAR a day and one move per 30 minutes, and acts only outside a
+  15-25% band, so most hours the right decision is to hold. Since the hourly loop started, every hold is on the trail.
+- **Are the numbers real?** `verify-claims` recomputes each swap's output from the router's return value on the mirror node and
+  checks the HBAR leg against the ledger's transfer list. Testnet gas is large next to these small moves (0.76 to 1.99 HBAR per swap),
+  and the trail and the page show it.
 
 ## Limits, plainly
 
@@ -169,8 +280,9 @@ model for a rule-based stand-in in dry runs only (refused when live, and the rec
 - In this demo the owner key sits on the same machine as the page's server (the page calls `src/agent.mjs approve` in a child
   process). In production the owner signs `ScheduleSign` on their own device or wallet; the scheduled transaction id is all it needs.
 - Sells need a standing, capped allowance (100 SAUCE) from the treasury to the router, signed by both keys at setup.
-- No multi-agent coordination, no x402 payments, no on-chain agent identity (ERC-8004 / HCS-14). Hedera Agent Kit is not used: the
-  agent talks to the network through the Hiero JS SDK and the mirror node directly.
+- No multi-agent coordination and no x402 payments. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
+  JS SDK and the mirror node directly.
+- The hourly loop proposes; it does not co-sign. If the owner is away, proposals expire after 30 minutes and the agent holds.
 - The HCS trail is append-only, so it keeps the early mistakes (the false 0 reading and its pause) next to their corrections.
 
 ## License

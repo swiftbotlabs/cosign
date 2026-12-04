@@ -11,23 +11,34 @@ const md = (s) => String(s ?? '').replace(/[|\n\r<>]/g, ' ').slice(0, 160);
 const when = (iso) => (iso ? iso.slice(0, 16).replace('T', ' ') : '');
 const recs = fs.readdirSync(DIR).filter((n) => /^p-\d+\.json$/.test(n)).sort()
   .map((n) => JSON.parse(fs.readFileSync(path.join(DIR, n)))).filter((r) => Array.isArray(r.trail) && r.trail.length > 0);
+// the hourly loop's holds are summarised in one row (they would otherwise be one row an hour)
+const loopHolds = recs.filter((r) => r.by === 'loop' && r.status === 'hold');
+const shown = recs.filter((r) => !loopHolds.includes(r));
 
 const rows = ['| When (UTC) | Proposal | Decision | Guard | Outcome | Links |', '|---|---|---|---|---|---|',
   '| 2026-12-03 18:51 | spike (script, no model) | 0.5 HBAR -> SAUCE | n/a | executed after the owner\'s co-sign: 25.971559 SAUCE | [schedule](https://hashscan.io/testnet/schedule/0.0.11717451), [topic](https://hashscan.io/testnet/topic/0.0.11717493) |'];
-for (const r of recs) {
+for (const r of shown) {
   const p = r.proposal || {}; const s = r.schedule || {}; const sh = r.treasury?.sauce_share_pct;
   const verb = p.from === 'HBAR' ? 'buy' : 'sell';
-  const decision = p.action === 'swap' ? `${verb} ${p.amount} ${md(p.from)} -> ${md(p.to)}${num(sh) ? ` (SAUCE was ${sh}%)` : ''}, said ${p.expected_out}` : `hold${num(sh) ? ` (SAUCE ${sh}%)` : ''}`;
+  let decision = p.action === 'swap' ? `${verb} ${p.amount} ${md(p.from)} -> ${md(p.to)}${num(sh) ? ` (SAUCE was ${sh}%)` : ''}, said ${p.expected_out}` : `hold${num(sh) ? ` (SAUCE ${sh}%)` : ''}`;
   const guard = r.guard?.ok ? `pass${r.chosen_option ? `, option ${md(r.chosen_option)}` : ''}` : `**refused ${(r.guard?.violations || []).map((v) => md(v.rule)).join(', ')}**`;
   let outcome = md(r.status);
   if (r.status === 'executed') outcome = `executed ${when(s.executed_at).slice(11)}, got ${s.actual_out} vs ${p.expected_out} expected (${s.reconciliation?.deviation_pct}%)`;
   else if (r.status === 'refused_by_guard') outcome = `nothing scheduled: live quote ${r.live_quote?.out}`;
   else if (r.status === 'awaiting_owner') outcome = 'scheduled, waiting for the owner';
   else if (r.status === 'rejected_by_owner') outcome = 'owner rejected; schedule withdrawn';
+  else if (r.status === 'expired') outcome = 'not co-signed within 30 min: the agent withdrew it';
+  else if (r.status === 'not_scheduled') outcome = `passed, not scheduled: ${md(r.not_scheduled)}`;
+  if (r.by === 'loop') decision = `${decision} (hourly loop)`;
   const seqs = r.trail.map((t) => t.seq).filter(Number.isFinite);
   const links = [s.id && `[schedule](${hs('schedule', s.id)})`, s.consensus && `[swap](${hs('transaction', s.consensus)})`,
     seqs.length && `trail #${Math.min(...seqs)}${seqs.length > 1 ? `-#${Math.max(...seqs)}` : ''}`].filter(Boolean).join(', ');
   rows.push(`| ${when(r.created_at)} | \`${r.id}\` (${md(r.model)}) | ${decision} | ${guard} | ${outcome} | ${links} |`);
+}
+if (loopHolds.length) {
+  const seqs = loopHolds.flatMap((r) => r.trail.map((t) => t.seq)).filter(Number.isFinite);
+  const shares = loopHolds.map((r) => r.options?.share_now_pct).filter(num);
+  rows.push(`| ${when(loopHolds[0].created_at)} to ${when(loopHolds.at(-1).created_at).slice(11)} | hourly loop, ${loopHolds.length} cycles | hold each time (SAUCE ${Math.min(...shares)}-${Math.max(...shares)}%${shares.every((x) => x >= 15 && x <= 25) ? ', inside 15-25%' : ''}) | pass | no move: one HCS message per hold | trail #${Math.min(...seqs)}-#${Math.max(...seqs)} |`);
 }
 function num(x) { return typeof x === 'number' && Number.isFinite(x); }
 
