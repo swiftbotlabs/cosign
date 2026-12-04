@@ -102,6 +102,13 @@ async function groq(prompt, k, model) {
   return (await r.json()).choices?.[0]?.message?.content ?? '';
 }
 
+/** Models sometimes pad "reasons" with an empty string. Trim string reasons and drop the empty ones; everything else is
+ * left as is for the guard (which still refuses a proposal with no reason, a non-string, an over-long reason or control characters). */
+export function normaliseReasons(p) {
+  if (p && Array.isArray(p.reasons)) p.reasons = p.reasons.map((r) => (typeof r === 'string' ? r.trim() : r)).filter((r) => r !== '');
+  return p;
+}
+
 /** Returns { proposal (parsed, still untrusted), model, raw } or throws. */
 export async function propose(input) {
   const prompt = input.policy?.version === 2 ? buildPromptV2(input) : buildPrompt(input);
@@ -111,7 +118,7 @@ export async function propose(input) {
     if (!k) { errors.push(`${model}: no key`); continue; }
     try {
       const raw = await fn(prompt, k, model);
-      const proposal = JSON.parse(raw.replace(/^```(json)?|```$/g, '').trim());
+      const proposal = normaliseReasons(JSON.parse(raw.replace(/^```(json)?|```$/g, '').trim()));
       return { proposal, model, raw, skipped: errors };
     } catch (e) { errors.push(`${model}: ${e.message}`); }
   }
