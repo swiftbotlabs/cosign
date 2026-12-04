@@ -80,6 +80,8 @@ export function trailSummary(rec) {
     option: rec.chosen_option ?? null, sim_out: rec.simulation?.out ?? null, model: rec.model, policy_hash: rec.policy?.hash,
     guard: rec.guard.ok ? 'pass' : rec.guard.violations.map((v) => v.rule),
     share_pct: rec.options?.share_now_pct ?? rec.treasury?.sauce_share_pct ?? null, by: rec.by || 'cli',
+    // the models that failed before this one answered (fixed short vocabulary, e.g. "gemini-3-flash-preview: 503")
+    ...(Array.isArray(rec.model_skipped) && rec.model_skipped.length ? { fallback: rec.model_skipped.join('; ').slice(0, 90) } : {}),
     ...(rec.not_scheduled ? { scheduled: false, why_not: String(rec.not_scheduled).slice(0, 80) } : {}),
     // policy v2 records: the kind of decision, the signals it named, the route and fee share the guard computed, the signals in numbers
     ...(rec.v2 ? { decision: p.decision, drivers: Array.isArray(p.signals_used) ? p.signals_used.slice(0, 8) : [], route: rec.guard.route ?? null,

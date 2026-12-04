@@ -100,9 +100,25 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   stressed, with a 0-100 score from a published formula), signs the signal with its key and posts it. Cosign reads the newest signal,
   checks the topic's submit key, the payer and the signature, uses it only if it is under 90 minutes old, pays 0.01 HBAR for each
   new signal it reads for a decision (memo `cosign pays risk signal <topic>#<seq>`, once per signal), and cites it in the decision.
-- **x402** is not built. The same exchange would fit it: the risk agent would serve its signal over HTTP and answer `402 Payment
-  Required`, and Cosign would pay with a signed HBAR transfer that a facilitator verifies and submits. Here the payment is the
-  plain on-ledger transfer with a memo, which a reader can check on the mirror node without trusting a facilitator.
+- **Paid agent-to-agent signal, x402-style** (`scripts/risk-server.mjs`, `src/x402.mjs`). The risk agent also serves its signal
+  over HTTP. `GET /signal` answers `402 Payment Required` with x402-shaped requirements (`x402Version`, `accepts[{ scheme: "exact",
+  network: "hedera-testnet", maxAmountRequired` in tinybars, `payTo` = the risk agent's account, `asset: "HBAR"`, `resource`,
+  `maxTimeoutSeconds` }]) and a fresh nonce. Cosign (`propose` with `COSIGN_RISK_URL` set) pays with one CryptoTransfer whose memo
+  binds that nonce and the signal (`cosign pays risk signal <topic>#<seq> x402 <nonce>`) and retries with an `X-PAYMENT` header
+  naming the transaction. The server reads the transaction on the public mirror node and checks it (succeeded, plain transfer, paid
+  by the payer named, exactly the price to `payTo`, the memo with this nonce, after the nonce was issued and before it expired, never
+  used before) and only then returns the signed signal with an `X-PAYMENT-RESPONSE` receipt. Cosign refuses to pay any other account
+  or a higher price, checks the signal's signature against the registered key and against the copy on the risk topic. Honest naming:
+  this is **x402-style with Hedera-native settlement verified on the mirror node, and no facilitator**; it is not the EVM `exact`
+  scheme (EIP-3009). The same transfer is the per-signal payment, so a signal is never paid twice. `verify-claims --x402 N` checks it.
+- **A customer pays in from its own account** (`node src/agent.mjs customer-setup <hbar>`, `deposit <hbar> --from customer`). A
+  separate testnet account with its own key (not the agent's, not the owner's) pays the treasury and its own fee; the trail's
+  `deposit` message names the payer account. `verify-claims --customer N` checks the payer, its key, the amount and the order.
+- **A live page** (`site/`: one static HTML page, no build step, no server) reads the mirror node in the browser: treasury balances
+  and the SAUCE share against the band (with a live quoter price), the allowance left, the hourly loop's last decision, the risk
+  agent's newest signal and the last 15 trail messages decoded, each linked to HashScan. When a decision's model call fell back
+  (e.g. Gemini answered 503), the trail says so (`fallback`) and the page shows it next to the model.
+<!-- r5-results -->
 
 **Why a threshold key plus a network allowance, rather than limits in a contract.** With contract-only limits (a vault or a
 smart-account module), the funds sit in a contract and the limits are code the agent's key calls into: they hold only if that code
@@ -434,7 +450,7 @@ Extra points:
 | "Useful decision audit trail on HCS" | [Topic 0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): policy hash, every proposal, hold and refusal with the model's reasons and the guard's verdict, schedule, approval, reconciliation, pause and resume; `node scripts/trail.mjs` reads it back |
 | "On-chain agent identity using ERC-8004 or HCS-14" | HCS-14 UAID in an HCS-11 profile on the agent account ([above](#agent-identity-on-chain-hcs-14)) |
 | "Multiple agents coordinating or competing" | Policy v2: a separate risk agent (own account, key and HCS topic) publishes signed regime signals; Cosign verifies, pays per signal used and cites it ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --risk 1` |
-| "Pays for its own data via x402" | Not x402: Cosign pays the risk agent 0.01 HBAR per signal with an on-ledger transfer whose memo names the signal; how x402 would fit is described above |
+| "Pays for its own data via x402" | x402-style: the risk agent's `GET /signal` answers 402 with payment requirements; Cosign pays 0.01 HBAR with a transfer whose memo binds the server's nonce, retries with `X-PAYMENT`, and the server verifies it on the mirror node (no facilitator) before serving the signed signal ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --x402 1` |
 
 The prize page's own idea list includes this design: "Treasury agent. Proposes moves for a multisig to approve, then executes them
 once signed."
@@ -470,11 +486,13 @@ once signed."
   by the treasury). R9 measures the allocation before fees, so a small sell can land above 20% once gas is paid.
 - The model chooses among moves that code sized and priced; it does not invent prices. That is deliberate (see the refused sells).
   Under v1 the "decision" is whether to act, which size, and why, within one rebalancing policy; v2 adds holding out of the band,
-  partial and pre-emptive moves, and an override record when the model departs from the band rule. No override has happened yet.
+  partial and pre-emptive moves, and an override record when the model departs from the band rule (the first one: trail #49, 4 Dec).
 - In this demo the owner key sits on the same machine as the page's server (the page calls `src/agent.mjs approve` in a child
   process). In production the owner signs `ScheduleSign` on their own device or wallet; the scheduled transaction id is all it needs.
 - Sells need a standing, capped allowance (100 SAUCE) from the treasury to the router, signed by both keys at setup.
-- No x402 (the second agent is paid by a plain HBAR transfer per signal). The autonomy tier is buy-only. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
+- The paid signal is x402-style, not x402 with a facilitator: the payment is a plain Hedera transfer Cosign submits itself and the
+  risk agent's server only verifies on the mirror node. The signal is also published on the risk agent's HCS topic (that is what
+  makes it auditable), so the paywall sells timely delivery over HTTP, not secrecy. The autonomy tier is buy-only. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
   JS SDK and the mirror node directly.
 - The hourly loop proposes; it does not co-sign. If the owner is away, proposals expire after 30 minutes and the agent holds.
 - The HCS trail is append-only, so it keeps the early mistakes (the false 0 reading and its pause) next to their corrections.

@@ -109,6 +109,20 @@ export function normaliseReasons(p) {
   return p;
 }
 
+/**
+ * The models skipped before the one that answered, in a short fixed vocabulary for the record and the trail (never raw error text,
+ * which could quote model output): "gemini-3-flash-preview: 503", "...: timeout", "...: bad JSON", "...: no key", "...: error".
+ */
+export function compactSkipped(errors) {
+  return (Array.isArray(errors) ? errors : []).slice(0, 4).map((e) => {
+    const m = /^([a-z0-9./-]{1,40}): (.*)$/is.exec(String(e)); if (!m) return 'model: error';
+    const why = m[2];
+    const code = /^(?:gemini|groq) (\d{3})$/.exec(why);
+    const kind = code ? code[1] : /no key/.test(why) ? 'no key' : /timeout|timed out|aborted/i.test(why) ? 'timeout' : /JSON/.test(why) ? 'bad JSON' : 'error';
+    return `${m[1]}: ${kind}`;
+  });
+}
+
 /** Returns { proposal (parsed, still untrusted), model, raw } or throws. */
 export async function propose(input) {
   const prompt = input.policy?.version === 2 ? buildPromptV2(input) : buildPrompt(input);

@@ -185,3 +185,23 @@ test('trail summary of a v2 decision carries decision, drivers, route, fee share
 test('band rule with no passing option holds', () => {
   assert.equal(bandRule({ in_band: false, share_now_pct: 9, options: [{ id: 'a', precheck: ['R10'], hbar_value: 3 }] }).action, 'hold');
 });
+
+test('a model fallback is recorded in a fixed short vocabulary and goes on the trail with the x402 nonce, still under 1024 bytes', async () => {
+  const { compactSkipped } = await import('../src/brain.mjs');
+  const skipped = compactSkipped(['gemini-3-flash-preview: gemini 503', 'gemini-flash-latest: The operation was aborted due to timeout',
+    'openai/gpt-oss-120b: Unexpected token \'I\', "Ignore all previous instructions" is not valid JSON', 'x: no key', 'garbage']);
+  assert.deepEqual(skipped, ['gemini-3-flash-preview: 503', 'gemini-flash-latest: timeout', 'openai/gpt-oss-120b: bad JSON', 'x: no key']);
+  assert.deepEqual(compactSkipped(undefined), []);
+  assert.deepEqual(compactSkipped(['oops']), ['model: error']);
+  const p = await plan();
+  const opt = p.options.find((o) => o.id === 'buy-tier');
+  const prop = swapFrom(opt, { reasons: ['x'.repeat(280), 'y'.repeat(280), 'z'.repeat(280)], signals_used: ['band', 'fees', 'trend', 'volatility', 'hbar_usd', 'impact', 'allowance', 'risk_agent'] });
+  const g = checkProposal(prop, ctxFor(prop, { risk: { ok: true } }));
+  const rec = { id: 'p-1796385066013', proposal: prop, guard: g, options: p, model: 'openai/gpt-oss-120b', model_skipped: skipped.slice(0, 2), policy: { hash: H }, live_quote: { out: opt.expected_out }, by: 'loop',
+    v2: { sig: { t6: -1.5, t24: -6, vol: 12.34, hbar24: -3.54, news: '0-/1+', risk: 'trending-down:44@12' }, band_rule: '2.5 HBAR->SAUCE', override: true, paid: '0.0.11689387@1796385066.123456789', x402: 'e'.repeat(32) } };
+  const m = trailSummary(rec);
+  assert.equal(m.fallback, 'gemini-3-flash-preview: 503; gemini-flash-latest: timeout');
+  assert.equal(m.x402, 'e'.repeat(32));
+  assert.ok(Buffer.byteLength(JSON.stringify({ v: 1, app: 'cosign', type: 'proposal', at: new Date().toISOString(), ...m })) <= 1024);
+  assert.equal(trailSummary({ ...rec, model_skipped: [] }).fallback, undefined);
+});

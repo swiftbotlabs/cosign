@@ -24,7 +24,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction, TransactionId } from '@hiero-ledger/sdk';
 import { snapshot, quote, MIRROR, getJson, DEC, gasPriceTinybar } from './market.mjs';
-import { propose } from './brain.mjs';
+import { propose, compactSkipped } from './brain.mjs';
 import { checkProposal, policyHash } from './policy.mjs';
 import { planOptions, trailSummary, trailType, SWAP_GAS } from './options.mjs';
 import { LIVE, loadKeys, makeClient, submit, buildScheduledSwap, scheduleBuy, cosign, withdraw, trail, estimateBuyGas, approveRouterAllowance, simulateSwap } from './hedera.mjs';
@@ -139,7 +139,7 @@ export async function doPropose(client, opts = {}) {
   // COSIGN_MODEL=offline: a rule-based stand-in (takes the first option that pre-checks, else holds) to rehearse the pipeline
   // without a model key. Dry runs only, and the record says so; a live run always asks the model.
   if (process.env.COSIGN_MODEL === 'offline' && LIVE) throw new Error('COSIGN_MODEL=offline is for dry runs only');
-  const { proposal, model } = process.env.COSIGN_MODEL === 'offline' ? offlineProposal(plan) : await propose({ policy, policy_hash, market, treasury, plan, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
+  const { proposal, model, skipped } = process.env.COSIGN_MODEL === 'offline' ? offlineProposal(plan) : await propose({ policy, policy_hash, market, treasury, plan, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
   let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
   const pairs = [['HBAR', 'SAUCE'], ['SAUCE', 'HBAR']];
   const okShape = proposal && proposal.action === 'swap' && pairs.some(([a, b]) => proposal.from === a && proposal.to === b) && typeof proposal.amount === 'number' && proposal.amount > 0 && proposal.amount <= 100000;
@@ -160,7 +160,7 @@ export async function doPropose(client, opts = {}) {
   }
   const option = plan.options.find((o) => o.from === proposal?.from && o.amount === proposal?.amount)?.id || null;
   const blocked = guard.ok && proposal.action === 'swap' && opts.noSchedule ? String(opts.noSchedule).slice(0, 80) : null;
-  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked, status: guard.ok ? (proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : 'awaiting_owner') : 'refused_by_guard', model, market, treasury, options: plan, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, chosen_option: option, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
+  const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked, status: guard.ok ? (proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : 'awaiting_owner') : 'refused_by_guard', model, model_skipped: compactSkipped(skipped), market, treasury, options: plan, policy: { name: policy.name, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target }, proposal, chosen_option: option, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard, schedule: null, trail: [], treasury_id: s.treasury || null, topic: s.topic || null };
   save(rec); log('proposal', rec.id, rec.status, JSON.stringify(guard.violations));
   const summary = trailSummary(rec);
   if (!LIVE) {
@@ -269,7 +269,7 @@ async function doProposeV2(client, opts = {}) {
   log('signals', JSON.stringify(signalsCompact(signals, risk)), 'allowance', JSON.stringify(allowance));
   log('options', plan.in_band ? 'in band' : plan.direction, JSON.stringify(plan.options.map((o) => [o.id, o.amount, o.route, o.fee_share_pct, o.precheck])), 'band rule', JSON.stringify(plan.band_rule));
   if (process.env.COSIGN_MODEL === 'offline' && LIVE) throw new Error('COSIGN_MODEL=offline is for dry runs only');
-  const { proposal, model } = opts.decide ? await opts.decide({ plan, signals, risk })
+  const { proposal, model, skipped } = opts.decide ? await opts.decide({ plan, signals, risk })
     : process.env.COSIGN_MODEL === 'offline' ? offlineProposalV2(plan)
     : await propose({ policy, policy_hash, market, treasury, plan, signals, risk, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
   let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
@@ -305,7 +305,7 @@ async function doProposeV2(client, opts = {}) {
   const b = plan.band_rule || {};
   const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked,
     status: !guard.ok ? 'refused_by_guard' : proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : guard.route === 'autonomous' ? 'autonomous_pending' : 'awaiting_owner',
-    model, market, treasury, options: plan, signals, risk, allowance, fee_inputs,
+    model, model_skipped: compactSkipped(skipped), market, treasury, options: plan, signals, risk, allowance, fee_inputs,
     policy: { name: policy.name, file: policyFile, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target, autonomy: policy.autonomy },
     proposal, chosen_option: proposal?.option_id ?? null, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard,
     v2: { sig: signalsCompact(signals, risk), band_rule: b.action === 'swap' ? `${b.amount} ${b.from}->${b.to}` : 'hold', override },
