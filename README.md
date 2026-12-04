@@ -63,7 +63,7 @@ flowchart TD
 | Market reader | `src/market.mjs` | read-only, numbers only (token names and memos never reach the model) |
 | Options | `src/options.mjs` | code: sizes, quotes, allocation after the move, gas cap |
 | Model | `src/brain.mjs` | untrusted output; holds no key |
-| Policy guard | `src/policy.mjs`, `policy.json` | deterministic; tested with planted bad proposals for every rule |
+| Policy guard | `src/policy.mjs`, `policy.json` | deterministic; planted bad proposals for every rule the code enforces (R8 is enforced by the network) |
 | Scheduler, co-sign, trail | `src/hedera.mjs` | nothing is sent unless `COSIGN_LIVE=1` |
 | Agent CLI | `src/agent.mjs` | `setup`, `propose`, `approve`, `reject`, `recheck`, `allow`, `deposit`, `resume`, `status` |
 | Reconciler | `src/reconcile.mjs` | reads the contract result from the mirror node |
