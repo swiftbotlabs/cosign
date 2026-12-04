@@ -496,7 +496,11 @@
       let data = {};
       try { data = await res.json(); } catch { data = {}; }
       if (res.ok) {
-        showResult(action === 'approve' ? 'Co-signed. The swap runs on Hedera now; this page updates when it is reconciled.' : 'Rejected. Nothing will move.', 'ok');
+        // the server answers after the agent has co-signed, read the result back from the ledger and reconciled it:
+        // show the updated record (executed + reconciliation + trail), scrolled to the top
+        showResult(action === 'approve' ? 'Co-signed. Reading the result back from the ledger…' : 'Rejected. Nothing will move.', 'ok');
+        await show(r.id);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       } else {
         const msg = clean(typeof data.error === 'string' ? data.error : `request failed (${res.status})`, 160);
         showResult(`Not sent: ${msg}. Nothing was signed.`, 'bad');

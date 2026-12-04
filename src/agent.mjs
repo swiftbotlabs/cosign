@@ -178,7 +178,7 @@ async function recheck(client, id) {
   rec.status = got.result === 'SUCCESS' ? 'executed' : 'failed';
   rec.schedule.actual_out = got.received; rec.schedule.gas_used = got.gas_used; rec.schedule.executed_at = got.executed_at; rec.schedule.consensus = got.consensus;
   rec.schedule.reconciliation = { expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason, corrected_from: before ? { actual: before.actual, reason: before.reason } : null };
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, recheck: true, result: got.result, expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, note: 'corrects the earlier reading (wrong source: parent tx token list)' } }));
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, recheck: true, result: got.result, expected: rec.proposal.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, note: before && before.actual !== got.received ? `corrects the earlier reading (${before.actual})` : 'confirms the earlier reading' } }));
   if (c.ok && s.paused?.id === id) {
     rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'resume', body: { after: id, why: 'recheck within tolerance' } }));
     s.paused = null; writeState(s);
