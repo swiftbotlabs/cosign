@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 // Check Cosign's claims against the ledger. Read-only: public Hedera testnet mirror node, no keys, no account, nothing sent.
-//   node scripts/verify-claims.mjs                       core claims (treasury key, trail, schedules, swaps, reconciliation, refusals, limits)
+//   node scripts/verify-claims.mjs                       core claims (treasury key, trail, schedules, swaps, reconciliation, refusals, limits,
+//                                                        and any owner rejection on the trail)
 //   node scripts/verify-claims.mjs --loop 6 --identity   also: at least 6 hourly-loop decisions on the trail, and the agent's HCS-14 identity
+//   --reject                                             also: at least one owner rejection on the trail (fails if there is none)
+//   --md                                                 print Markdown instead: every timestamp, id and trail number links to HashScan
+//   --md --readme                                        also replace the block between <!-- claims:start --> and <!-- claims:end -->
+//                                                        in README.md (refused unless every claim passes)
 // Prints PASS/FAIL per claim with the numbers it recomputed; exits 1 if any claim fails (0 checked counts as a fail).
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
@@ -11,16 +16,21 @@ import { MIRROR, getJson, IDS } from '../src/market.mjs';
 import { policyHash } from '../src/policy.mjs';
 import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
+import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
 const LOOP_MIN = opt('--loop') != null ? Number(opt('--loop')) : null;
 if (LOOP_MIN != null && !(Number.isInteger(LOOP_MIN) && LOOP_MIN >= 1 && LOOP_MIN <= 1000)) { console.error('usage: --loop <1-1000>'); process.exit(2); }
+const MD = args.includes('--md'), README = args.includes('--readme');
+if (README && !MD) { console.error('--readme needs --md'); process.exit(2); }
 const policy = JSON.parse(fs.readFileSync(new URL('../policy.json', import.meta.url)));
 const PH = policyHash(policy);
 const results = [];
-const claim = (ok, name, detail) => { results.push({ ok: !!ok, name, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}\n      ${detail}`); return !!ok; };
-const tsIso = (ts) => new Date(Number(String(ts).split('.')[0]) * 1000).toISOString().replace('.000Z', 'Z');
+const out = [];
+const print = (s) => { if (MD) out.push(s); else console.log(s); };
+const notes = []; // Markdown: informational lines go under the numbered list
+const note = (text, mdText) => { if (MD) notes.push(mdText); else console.log(text); };
 const b64hex = (b) => Buffer.from(b, 'base64').toString('hex');
 
 // ---- reads
@@ -34,25 +44,36 @@ for (let url = `${MIRROR}/api/v1/topics/${COSIGN.trail}/messages?limit=100&order
   for (const m of r.messages || []) { let body = null; try { body = JSON.parse(Buffer.from(m.message, 'base64').toString('utf8')); } catch { /* unparsed */ } msgs.push({ seq: m.sequence_number, ts: m.consensus_timestamp, payer: m.payer_account_id, body }); }
   url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
 }
-console.log(`Cosign claims, checked against the Hedera testnet mirror node (${MIRROR}) at ${new Date().toISOString()}\n`);
+const known = { [COSIGN.agent]: 'account', [COSIGN.treasury]: 'account', [COSIGN.trail]: 'topic', [IDS.router]: 'contract' };
+const F = formatter({ md: MD, msgs, known });
+const { ts: T, ent: E, seq: S, link: L, safe } = F;
+const ACC = (id) => E('account', id), TOP = (id) => E('topic', id), SCH = (id) => E('schedule', id);
+const claim = (ok, name, detail) => {
+  results.push({ ok: !!ok, name, detail });
+  if (MD) print(`${results.length}. **${ok ? 'PASS' : 'FAIL'}** ${name}  \n   ${String(detail).split('\n').map((l) => l.trim()).join('  \n   ')}`);
+  else print(`${ok ? 'PASS' : 'FAIL'}  ${name}\n      ${detail}`);
+  return !!ok;
+};
+const startedAt = new Date().toISOString();
+if (!MD) print(`Cosign claims, checked against the Hedera testnet mirror node (${MIRROR}) at ${startedAt}\n`);
 
 // 1 the treasury's key
 const tk = treas.key?._type === 'ProtobufEncoded' ? thresholdKey(treas.key.key) : null;
 const ownerKey = tk?.keys.find((k) => k !== agentKey);
 claim(tk && tk.threshold === 2 && tk.keys.length === 2 && tk.keys.includes(agentKey) && ownerKey,
-  `Treasury ${COSIGN.treasury} needs 2 of 2 keys: the agent's and the owner's`,
-  tk ? `threshold ${tk.threshold} of ${tk.keys.length} ECDSA keys; agent key (= account ${COSIGN.agent}) ${agentKey?.slice(0, 10)}… is one, owner key ${ownerKey?.slice(0, 10)}… the other` : 'treasury key is not a threshold key');
+  `Treasury ${ACC(COSIGN.treasury)} needs 2 of 2 keys: the agent's and the owner's`,
+  tk ? `threshold ${tk.threshold} of ${tk.keys.length} ECDSA keys; agent key (= account ${ACC(COSIGN.agent)}) ${agentKey?.slice(0, 10)}… is one, owner key ${ownerKey?.slice(0, 10)}… the other` : 'treasury key is not a threshold key');
 
 // 2 the trail: only the agent posts, in order, policy first
 const seqOk = msgs.length > 0 && msgs.every((m, i) => m.seq === i + 1);
 const allAgent = msgs.length > 0 && msgs.every((m) => m.payer === COSIGN.agent && m.body?.app === 'cosign');
 claim(topic.submit_key?.key === agentKey && seqOk && allAgent,
-  `Decision trail ${COSIGN.trail}: only the agent key can post; ${msgs.length} messages, sequence 1..${msgs.length} without gaps`,
-  `submit key = agent key: ${topic.submit_key?.key === agentKey}; contiguous: ${seqOk}; every message paid by ${COSIGN.agent} and parses as a Cosign record: ${allAgent}`);
+  `Decision trail ${TOP(COSIGN.trail)}: only the agent key can post; ${msgs.length} messages, sequence 1..${msgs.length} without gaps`,
+  `submit key = agent key: ${topic.submit_key?.key === agentKey}; contiguous: ${seqOk}; every message paid by ${ACC(COSIGN.agent)} and parses as a Cosign record: ${allAgent}`);
 const pol = msgs[0]?.body;
 claim(pol?.type === 'policy' && pol.policy_hash === PH && pol.treasury === COSIGN.treasury && pol.threshold === '2of2',
   'The policy in this repo (policy.json) is the one the agent published first on the trail',
-  `sha256(canonical policy.json) = ${PH.slice(0, 16)}…; trail #1 = ${String(pol?.policy_hash).slice(0, 16)}… (${pol?.type}, treasury ${pol?.treasury}, ${pol?.threshold})`);
+  `sha256(canonical policy.json) = ${PH.slice(0, 16)}…; trail ${S(1)} = ${safe(String(pol?.policy_hash).slice(0, 16))}… (${safe(pol?.type)}, treasury ${safe(pol?.treasury)}, ${safe(pol?.threshold)})`);
 const cited = msgs.filter((m) => ['proposal', 'refused', 'hold'].includes(m.body?.type));
 claim(cited.length > 0 && cited.every((m) => m.body.policy_hash === PH), `Every decision on the trail cites that policy hash`, `${cited.length} decisions (proposals, refusals, holds), all citing ${PH.slice(0, 12)}…: ${cited.every((m) => m.body.policy_hash === PH)}`);
 
@@ -63,22 +84,26 @@ const router = new Interface([
 ]);
 const longZero = (id) => '0x' + BigInt(id.split('.')[2]).toString(16).padStart(40, '0');
 const executed = [];
+const schedules = new Map();
+const getSchedule = async (id) => { if (!schedules.has(id)) schedules.set(id, await getJson(`${MIRROR}/api/v1/schedules/${id}`)); return schedules.get(id); };
 for (const s of msgs.filter((m) => m.body?.type === 'scheduled')) {
   const id = s.body.id, schId = s.body.schedule;
+  if (!/^p-[a-z0-9-]{1,40}$/.test(String(id)) || !/^0\.0\.\d+$/.test(String(schId))) { claim(false, `Trail ${S(s.seq)}: a scheduled message with a malformed id`, 'refusing to read it'); continue; }
   const prop = msgs.find((m) => m.body?.type === 'proposal' && m.body.id === id)?.body;
-  const sch = await getJson(`${MIRROR}/api/v1/schedules/${schId}`);
+  const sch = await getSchedule(schId);
   const sigs = (sch.signatures || []).map((x) => ({ key: b64hex(x.public_key_prefix), ts: x.consensus_timestamp }));
   const ownerSig = sigs.find((x) => x.key === ownerKey);
   const agentFirst = sigs.find((x) => x.key === agentKey && x.ts === sch.consensus_timestamp);
   const shape = sch.creator_account_id === COSIGN.agent && sch.payer_account_id === COSIGN.treasury && sch.admin_key?.key === agentKey;
-  if (!sch.executed_timestamp) { claim(shape, `Schedule ${schId} (${id}): created by the agent, never executed`, `deleted ${sch.deleted}; signatures ${sigs.length}`); continue; }
+  if (!sch.executed_timestamp) { claim(shape, `Schedule ${SCH(schId)} (${id}): created by the agent, never executed`, `deleted ${sch.deleted}; signatures ${sigs.length}`); continue; }
   // executed: the owner's signature arrived in the same consensus second as execution, after the agent's at creation
   const sameMoment = ownerSig && Number(ownerSig.ts.split('.')[0]) === Number(sch.executed_timestamp.split('.')[0]);
   const waitedMin = ((Number(sch.executed_timestamp) - Number(sch.consensus_timestamp)) / 60).toFixed(1);
   claim(shape && agentFirst && ownerSig && sameMoment,
-    `Schedule ${schId} (${id}): the agent signed at creation; it executed only when the owner's key signed`,
-    `payer = treasury, admin = agent key; agent signature ${tsIso(sch.consensus_timestamp)}, owner signature ${ownerSig ? tsIso(ownerSig.ts) : 'none'}, executed ${tsIso(sch.executed_timestamp)} (${waitedMin} min waiting for the owner)`);
-  // the swap
+    `Schedule ${SCH(schId)} (${id}): the agent signed at creation; it executed only when the owner's key signed`,
+    `payer = treasury, admin = agent key; agent signature ${T(sch.consensus_timestamp)}, owner signature ${ownerSig ? T(ownerSig.ts) : 'none'}, executed ${T(sch.executed_timestamp)} (${waitedMin} min waiting for the owner)`);
+  // the swap (a read that fails is a failed claim, not a crash)
+  try {
   const tx = (await getJson(`${MIRROR}/api/v1/transactions?timestamp=${sch.executed_timestamp}`)).transactions?.[0];
   const cr = await getJson(`${MIRROR}/api/v1/contracts/${IDS.router}/results/${sch.executed_timestamp}`);
   const [calls] = router.decodeFunctionData('multicall', cr.function_parameters);
@@ -94,27 +119,28 @@ for (const s of msgs.filter((m) => m.body?.type === 'scheduled')) {
   // the treasury's HBAR movement in the ledger's own transfer list: a buy pays amountIn + fee; a sell receives amountOut and pays the fee
   const hbarLegOk = tr != null && (buy ? -tr === Number(p.amountIn) + fee : tr === Number(outRaw) - fee);
   claim(tx?.result === 'SUCCESS' && tx.scheduled === true && tx.entity_id === IDS.router && recip.toLowerCase() === longZero(COSIGN.treasury) && hbarLegOk && prop && Math.abs(amtIn - prop.amount) < 1e-9,
-    `Swap for ${id}: ${amtIn} ${prop?.from} -> ${out} ${prop?.to} on the SaucerSwap V2 router, paid by and paid to the treasury`,
-    `scheduled CONTRACTCALL ${tx?.result} on ${tx?.entity_id}, gas used ${cr.gas_used}; recipient ${recip.toLowerCase() === longZero(COSIGN.treasury) ? 'treasury' : recip}; amountIn = proposed ${prop?.amount}; minimum ${minOut}; treasury HBAR leg ${tr / 1e8} incl. fee ${fee / 1e8}: ${hbarLegOk ? 'matches' : 'MISMATCH'}`);
+    `Swap for ${id}: ${amtIn} ${safe(prop?.from)} -> ${out} ${safe(prop?.to)} on the SaucerSwap V2 router, paid by and paid to the treasury`,
+    `scheduled ${L('CONTRACTCALL', `https://hashscan.io/testnet/transaction/${sch.executed_timestamp}`)} ${tx?.result} on ${E('contract', tx?.entity_id)}, gas used ${cr.gas_used}; recipient ${recip.toLowerCase() === longZero(COSIGN.treasury) ? 'treasury' : recip}; amountIn = proposed ${prop?.amount}; minimum ${minOut}; treasury HBAR leg ${tr / 1e8} incl. fee ${fee / 1e8}: ${hbarLegOk ? 'matches' : 'MISMATCH'}`);
   // reconciliation, recomputed: ledger output vs the expected output the agent posted before scheduling
   const recs = msgs.filter((m) => m.body?.type === 'reconciliation' && m.body.id === id);
   const lastRec = recs.at(-1)?.body;
   const dev = prop ? ((out - prop.expected_out) / prop.expected_out) * 100 : NaN;
-  const corrected = recs.length > 1 ? ` (earlier reading on the trail: ${recs.slice(0, -1).map((r) => `#${r.seq} said ${r.body.actual}`).join(', ')}; corrected by #${recs.at(-1).seq})` : '';
+  const corrected = recs.length > 1 ? ` (earlier reading on the trail: ${recs.slice(0, -1).map((r) => `${S(r.seq)} said ${safe(r.body.actual)}`).join(', ')}; corrected by ${S(recs.at(-1).seq)})` : '';
   claim(lastRec && Math.abs(lastRec.actual - out) < 1e-9 && Math.abs(dev - lastRec.deviation_pct) < 0.001 && out >= minOut,
     `Reconciliation for ${id}: the agent's posted result matches the ledger`,
-    `expected ${prop?.expected_out} (trail #${msgs.find((m) => m.body?.type === 'proposal' && m.body.id === id)?.seq}), ledger ${out}, recomputed deviation ${(Math.abs(dev) < 5e-4 ? 0 : dev).toFixed(3)}%, trail says ${lastRec?.deviation_pct}%${corrected}`);
+    `expected ${prop?.expected_out} (trail ${S(msgs.find((m) => m.body?.type === 'proposal' && m.body.id === id)?.seq)}), ledger ${out}, recomputed deviation ${(Math.abs(dev) < 5e-4 ? 0 : dev).toFixed(3)}%, trail says ${safe(lastRec?.deviation_pct)}%${corrected}`);
   executed.push({ id, at: Number(sch.executed_timestamp) * 1000, hbar: buy ? amtIn : out });
+  } catch (e) { claim(false, `Swap for ${id}: read back from the mirror node`, `could not read or decode it: ${safe(String(e.message).slice(0, 160))}`); }
 }
 claim(executed.length >= 3, `At least 3 model-chosen swaps executed with both keys`, `${executed.length} executed: ${executed.map((e) => e.id).join(', ')}`);
 
 // 6 the policy limits held on what actually executed (amounts from the ledger, times from consensus)
-const L = policy.limits;
-const per = executed.every((e) => e.hbar <= L.max_per_move_hbar);
-const day = executed.every((e) => executed.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= L.max_per_day_hbar);
+const Lm = policy.limits;
+const per = executed.every((e) => e.hbar <= Lm.max_per_move_hbar);
+const day = executed.every((e) => executed.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= Lm.max_per_day_hbar);
 const gaps = executed.slice(1).map((e, i) => (e.at - executed[i].at) / 60e3);
-claim(executed.length > 0 && per && day && gaps.every((g) => g >= L.cooldown_minutes),
-  `Executed moves stayed inside the policy: <= ${L.max_per_move_hbar} HBAR each (R2), <= ${L.max_per_day_hbar} HBAR per 24 h (R3), >= ${L.cooldown_minutes} min apart (R5)`,
+claim(executed.length > 0 && per && day && gaps.every((g) => g >= Lm.cooldown_minutes),
+  `Executed moves stayed inside the policy: <= ${Lm.max_per_move_hbar} HBAR each (R2), <= ${Lm.max_per_day_hbar} HBAR per 24 h (R3), >= ${Lm.cooldown_minutes} min apart (R5)`,
   `HBAR value per move ${executed.map((e) => e.hbar.toFixed(4)).join(', ')}; minutes between moves ${gaps.map((g) => g.toFixed(0)).join(', ')}`);
 
 // 7 refusals: on the record, and never scheduled
@@ -122,23 +148,68 @@ const refused = msgs.filter((m) => m.body?.type === 'refused');
 const neverScheduled = refused.every((r) => !msgs.some((m) => m.body?.type === 'scheduled' && m.body.id === r.body.id));
 claim(refused.length > 0 && neverScheduled,
   `The guard's refusals are on the trail, and nothing was scheduled for them`,
-  refused.map((r) => `#${r.seq} ${tsIso(r.ts)} ${r.body.action} ${r.body.amount} ${r.body.from}->${r.body.to} said ${r.body.expected_out}${r.body.live_quote != null ? ` vs quote ${r.body.live_quote}` : ''}: refused ${[].concat(r.body.guard).join(',')} (${r.body.model})`).join('\n      ') || 'none');
+  refused.map((r) => `${S(r.seq)} ${T(r.ts)} ${safe(r.body.action)} ${safe(r.body.amount)} ${safe(r.body.from)}->${safe(r.body.to)} said ${safe(r.body.expected_out)}${r.body.live_quote != null ? ` vs quote ${safe(r.body.live_quote)}` : ''}: refused ${safe([].concat(r.body.guard).join(','))} (${safe(r.body.model)})`).join('\n      ') || 'none');
+
+// 7b owner rejections: the agent deleted the schedule, it never executed, the owner never signed, the rejection is on the trail
+const rejects = msgs.filter((m) => m.body?.type === 'reject');
+for (const rj of rejects) {
+  const schId = String(rj.body.schedule || '');
+  if (!/^0\.0\.\d+$/.test(schId)) { claim(false, `Owner rejection ${S(rj.seq)}: names no valid schedule`, 'malformed reject message'); continue; }
+  const sch = await getSchedule(schId);
+  // the delete transaction: from the trail's delete_tx if present, else the agent account's ScheduleDelete for this schedule
+  let delTx = null;
+  const tid = mirrorTxId(rj.body.delete_tx);
+  if (tid) delTx = (await getJson(`${MIRROR}/api/v1/transactions/${tid}`).catch(() => ({}))).transactions?.find((t) => t.name === 'SCHEDULEDELETE') || null;
+  if (!delTx) delTx = (await getJson(`${MIRROR}/api/v1/transactions?account.id=${COSIGN.agent}&transactiontype=SCHEDULEDELETE&limit=100&order=desc`)).transactions?.find((t) => t.entity_id === schId) || null;
+  const c = checkRejection({ rej: rj, msgs, sch, delTx, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, agentKey, ownerKey } });
+  const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+  claim(c.ok, `Owner rejection of ${safe(rj.body.id)}: schedule ${SCH(schId)} was deleted by the agent and never executed; the rejection is on the trail`,
+    `proposal ${c.proposal ? S(c.proposal.seq) : 'missing'}, scheduled ${c.scheduled ? S(c.scheduled.seq) : 'missing'} ${sch?.consensus_timestamp ? T(sch.consensus_timestamp) : ''}; ` +
+    `${delTx ? `${L('ScheduleDelete', `https://hashscan.io/testnet/transaction/${delTx.consensus_timestamp}`)} ${delTx.result} ${T(delTx.consensus_timestamp)}` : 'no ScheduleDelete found'}; ` +
+    `deleted ${sch?.deleted}, executed ${sch?.executed_timestamp ? T(sch.executed_timestamp) : 'never'}, signatures ${(sch?.signatures || []).length} (owner: ${(sch?.signatures || []).some((x) => b64hex(x.public_key_prefix) === ownerKey) ? 'signed' : 'never'}); ` +
+    `reject ${S(rj.seq)} ${T(rj.ts)}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+}
+if (args.includes('--reject')) claim(rejects.length >= 1, 'At least one owner rejection on the trail', `${rejects.length} reject message(s)${rejects.length ? `: ${rejects.map((r) => S(r.seq)).join(', ')}` : ''}`);
+else if (!rejects.length) note('INFO  no owner rejection on the trail yet (checked when one exists; --reject requires one)', 'No owner rejection on the trail yet (it is checked when one exists; `--reject` requires one).');
 
 // 8 the hourly loop (optional: --loop N)
 const holds = msgs.filter((m) => m.body?.by === 'loop' && ['hold', 'proposal', 'refused'].includes(m.body?.type));
 if (LOOP_MIN != null) {
   const span = holds.length > 1 ? ((Number(holds.at(-1).ts) - Number(holds[0].ts)) / 3600).toFixed(1) : '0';
   claim(holds.length >= LOOP_MIN, `The agent runs on a schedule: at least ${LOOP_MIN} hourly-loop decisions on the trail`,
-    `${holds.length} loop decisions (${holds.filter((m) => m.body.type === 'hold').length} holds) over ${span} h, #${holds[0]?.seq ?? '-'} to #${holds.at(-1)?.seq ?? '-'}`);
-} else console.log(`INFO  hourly-loop decisions on the trail so far: ${holds.length} (check with --loop N)`);
+    `${holds.length} loop decisions (${holds.filter((m) => m.body.type === 'hold').length} holds) over ${span} h, ${holds[0] ? S(holds[0].seq) : '#-'} ${holds[0] ? T(holds[0].ts) : ''} to ${holds.at(-1) ? S(holds.at(-1).seq) : '#-'} ${holds.at(-1) ? T(holds.at(-1).ts) : ''}`);
+} else note(`INFO  hourly-loop decisions on the trail so far: ${holds.length} (check with --loop N)`, `Hourly-loop decisions on the trail so far: ${holds.length} (checked with \`--loop N\`).`);
 
 // 9 identity (optional: --identity)
 if (args.includes('--identity')) {
   const { checkIdentity } = await import('./identity.mjs');
   const c = await checkIdentity();
-  claim(c.ok, `The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account ${COSIGN.agent}`, c.lines.join('\n      '));
+  if (c.topic) known[c.topic] = 'topic';
+  claim(c.ok, `The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account ${ACC(COSIGN.agent)}`, c.lines.map((l) => F.ids(l)).join('\n      '));
 }
 
 const fails = results.filter((r) => !r.ok).length;
-console.log(`\n${results.length - fails}/${results.length} claims PASS${fails ? `, ${fails} FAIL` : ''}`);
+const verdict = `${results.length - fails}/${results.length} claims PASS${fails ? `, ${fails} FAIL` : ''}`;
 if (!results.length || fails) process.exitCode = 1;
+if (!MD) { console.log(`\n${verdict}`); }
+else {
+  const cmd = ['node scripts/verify-claims.mjs', ...args.filter((a) => a !== '--readme')].join(' ');
+  const block = [
+    `Output of \`${cmd}\`, run ${startedAt.replace(/\.\d+Z$/, 'Z')} against the public testnet mirror node: **${verdict}**. ` +
+    `Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. ` +
+    `Regenerate with \`node scripts/verify-claims.mjs --loop ${LOOP_MIN ?? 6} --identity --md --readme\`.`,
+    '', ...out, ...(notes.length ? ['', ...notes.map((n) => `_${n}_`)] : []), '',
+  ].join('\n');
+  console.log(block);
+  if (README) {
+    if (!results.length || fails) { console.error('README not changed: not every claim passes'); process.exitCode = 1; }
+    else {
+      const f = new URL('../README.md', import.meta.url);
+      const md = fs.readFileSync(f, 'utf8');
+      const a = '<!-- claims:start -->', b = '<!-- claims:end -->';
+      const i = md.indexOf(a), j = md.indexOf(b);
+      if (i < 0 || j < i) { console.error(`README has no ${a} ... ${b} block`); process.exitCode = 1; }
+      else { fs.writeFileSync(f, md.slice(0, i + a.length) + '\n' + block + md.slice(j)); console.error('README claims block updated'); }
+    }
+  }
+}

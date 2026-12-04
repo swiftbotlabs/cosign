@@ -29,7 +29,60 @@ executed moves stayed inside R2, R3 and R5; the refused proposals are on the tra
 fails. A copy of the repo with one planted change (the per-move limit cut to 0.5 HBAR in `policy.json`) fails 3 claims.
 `--loop <n>` adds "at least n hourly decisions on the trail" and `--identity` adds the on-chain identity check below.
 
-Result on 2026-12-04 after the sixth hourly cycle, `node scripts/verify-claims.mjs --loop 6 --identity`: **18/18 claims PASS**.
+Result on 2026-12-04 after the sixth hourly cycle, `node scripts/verify-claims.mjs --loop 6 --identity`: **18/18 claims PASS**. The full
+output is pinned below, with every timestamp, id and trail message linked to HashScan, so each claim can be checked by a click. If an
+owner rejection is on the trail, the script also checks it: the schedule was deleted by the agent, never executed, never signed by the
+owner, and the rejection is on the trail (`--reject` requires one).
+
+## The claims, checked: pinned output with HashScan links
+
+<!-- claims:start -->
+Output of `node scripts/verify-claims.mjs --loop 6 --identity --md`, run 2026-12-04T09:43:19Z against the public testnet mirror node: **18/18 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --md --readme`.
+
+1. **PASS** Treasury [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) needs 2 of 2 keys: the agent's and the owner's  
+   threshold 2 of 2 ECDSA keys; agent key (= account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)) 0273cb6ecc… is one, owner key 02c6f2691b… the other
+2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 27 messages, sequence 1..27 without gaps  
+   submit key = agent key: true; contiguous: true; every message paid by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) and parses as a Cosign record: true
+3. **PASS** The policy in this repo (policy.json) is the one the agent published first on the trail  
+   sha256(canonical policy.json) = 704bceae6f20336b…; trail [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) = 704bceae6f20336b… (policy, treasury 0.0.11717257, 2of2)
+4. **PASS** Every decision on the trail cites that policy hash  
+   11 decisions (proposals, refusals, holds), all citing 704bceae6f20…: true
+5. **PASS** Schedule [0.0.11717730](https://hashscan.io/testnet/schedule/0.0.11717730) (p-1796325281064): the agent signed at creation; it executed only when the owner's key signed  
+   payer = treasury, admin = agent key; agent signature [2026-12-03T19:14:46Z](https://hashscan.io/testnet/transaction/1796325286.919202646), owner signature [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640300), executed [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640301) (3.3 min waiting for the owner)
+6. **PASS** Swap for p-1796325281064: 1.026182 HBAR -> 53.293513 SAUCE on the SaucerSwap V2 router, paid by and paid to the treasury  
+   scheduled [CONTRACTCALL](https://hashscan.io/testnet/transaction/1796325484.678640301) SUCCESS on [0.0.1414040](https://hashscan.io/testnet/contract/0.0.1414040), gas used 197003; recipient treasury; amountIn = proposed 1.026182; minimum 52.760577; treasury HBAR leg -3.01802614 incl. fee 1.99184414: matches
+7. **PASS** Reconciliation for p-1796325281064: the agent's posted result matches the ledger  
+   expected 53.29355 (trail [#2](https://hashscan.io/testnet/transaction/1796325282.958819394)), ledger 53.293513, recomputed deviation 0.000%, trail says 0% (earlier reading on the trail: [#5](https://hashscan.io/testnet/transaction/1796325498.959394419) said 0; corrected by [#7](https://hashscan.io/testnet/transaction/1796326244.223465953))
+8. **PASS** Schedule [0.0.11722585](https://hashscan.io/testnet/schedule/0.0.11722585) (p-1796354288008): the agent signed at creation; it executed only when the owner's key signed  
+   payer = treasury, admin = agent key; agent signature [2026-12-04T03:18:10Z](https://hashscan.io/testnet/transaction/1796354290.525657353), owner signature [2026-12-04T03:18:32Z](https://hashscan.io/testnet/transaction/1796354312.268528157), executed [2026-12-04T03:18:32Z](https://hashscan.io/testnet/transaction/1796354312.268528158) (0.4 min waiting for the owner)
+9. **PASS** Swap for p-1796354288008: 23.745593 SAUCE -> 0.48947135 HBAR on the SaucerSwap V2 router, paid by and paid to the treasury  
+   scheduled [CONTRACTCALL](https://hashscan.io/testnet/transaction/1796354312.268528158) SUCCESS on [0.0.1414040](https://hashscan.io/testnet/contract/0.0.1414040), gas used 910393; recipient treasury; amountIn = proposed 23.745593; minimum 0.48457663; treasury HBAR leg -1.19052865 incl. fee 1.68: matches
+10. **PASS** Reconciliation for p-1796354288008: the agent's posted result matches the ledger  
+   expected 0.48947135 (trail [#12](https://hashscan.io/testnet/transaction/1796354288.821024104)), ledger 0.48947135, recomputed deviation 0.000%, trail says 0%
+11. **PASS** Schedule [0.0.11722883](https://hashscan.io/testnet/schedule/0.0.11722883) (p-1796356226533): the agent signed at creation; it executed only when the owner's key signed  
+   payer = treasury, admin = agent key; agent signature [2026-12-04T03:50:29Z](https://hashscan.io/testnet/transaction/1796356229.842848512), owner signature [2026-12-04T03:51:02Z](https://hashscan.io/testnet/transaction/1796356262.178439104), executed [2026-12-04T03:51:02Z](https://hashscan.io/testnet/transaction/1796356262.178439105) (0.5 min waiting for the owner)
+12. **PASS** Swap for p-1796356226533: 0.663453 HBAR -> 31.992779 SAUCE on the SaucerSwap V2 router, paid by and paid to the treasury  
+   scheduled [CONTRACTCALL](https://hashscan.io/testnet/transaction/1796356262.178439105) SUCCESS on [0.0.1414040](https://hashscan.io/testnet/contract/0.0.1414040), gas used 196907; recipient treasury; amountIn = proposed 0.663453; minimum 31.672851; treasury HBAR leg -1.419453 incl. fee 0.756: matches
+13. **PASS** Reconciliation for p-1796356226533: the agent's posted result matches the ledger  
+   expected 31.992779 (trail [#17](https://hashscan.io/testnet/transaction/1796356227.359888324)), ledger 31.992779, recomputed deviation 0.000%, trail says 0%
+14. **PASS** At least 3 model-chosen swaps executed with both keys  
+   3 executed: p-1796325281064, p-1796354288008, p-1796356226533
+15. **PASS** Executed moves stayed inside the policy: <= 2 HBAR each (R2), <= 5 HBAR per 24 h (R3), >= 30 min apart (R5)  
+   HBAR value per move 1.0262, 0.4895, 0.6635; minutes between moves 480, 32
+16. **PASS** The guard's refusals are on the trail, and nothing was scheduled for them  
+   [#10](https://hashscan.io/testnet/transaction/1796329033.513475104) [2026-12-03T20:17:13Z](https://hashscan.io/testnet/transaction/1796329033.513475104) swap 23.73416 SAUCE->HBAR said 0.492084: refused R7 (gemini-3-flash-preview)  
+   [#11](https://hashscan.io/testnet/transaction/1796329111.993467056) [2026-12-03T20:18:31Z](https://hashscan.io/testnet/transaction/1796329111.993467056) swap 23.75 SAUCE->HBAR said 0.4925: refused R7 (openai/gpt-oss-120b)
+17. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
+   6 loop decisions (6 holds) over 5.0 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#27](https://hashscan.io/testnet/transaction/1796376279.128905104) [2026-12-04T09:24:39Z](https://hashscan.io/testnet/transaction/1796376279.128905104)
+18. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
+   PASS  account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) memo points to an HCS-11 profile: "hcs-11:hcs://1/[0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203)"  
+   PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203): no admin key (immutable), submit key set (HCS-1)  
+   PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203) submit key = the agent account's key  
+   PASS  HCS-1 file: 1 chunk(s), zstd, sha256 70a5ed1334cda59b… = topic memo  
+   PASS  HCS-11 profile: uaid re-derived from its six inputs (SHA-384, Base58): uaid:aid:7MDVeTq6xihvGsXa4RxJdAhgXxzagcpfVdo8QTACj3jt5rPG7ypwrkScXNRN72bZxW;uid=0;registry=self;proto=rest;nativeId=hedera:testnet:[0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)
+
+_No owner rejection on the trail yet (it is checked when one exists; `--reject` requires one)._
+<!-- claims:end -->
 
 ## What this shows that most agent demos don't
 
@@ -215,8 +268,8 @@ Node 22+. Nothing below sends a transaction unless `COSIGN_LIVE=1`.
 
 ```bash
 npm ci --ignore-scripts
-npm test                                    # 84 tests: guard, options, loop caps, identity, key decoding, scheduler, reconciliation, server
-node scripts/verify-claims.mjs              # read-only: every claim above checked against the mirror node (no keys)
+npm test                                    # 105 tests: guard, options, loop caps, identity, key decoding, scheduler, owner reject, claim checks, reconciliation, server
+node scripts/verify-claims.mjs              # read-only: every claim above checked against the mirror node (no keys); --md prints it with HashScan links
 node src/agent.mjs propose                  # dry: live market + options + model + guard + rehearsal; the schedule is built and signed offline
 node scripts/loop.mjs                       # dry: one hourly cycle (log and state under <loop dir>/dry/); nothing sent
 node scripts/identity.mjs                   # dry: the HCS-11 profile, the UAID and the HCS-1 chunks; nothing sent
