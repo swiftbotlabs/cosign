@@ -197,7 +197,7 @@ else {
   const block = [
     `Output of \`${cmd}\`, run ${startedAt.replace(/\.\d+Z$/, 'Z')} against the public testnet mirror node: **${verdict}**. ` +
     `Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. ` +
-    `Regenerate with \`node scripts/verify-claims.mjs --loop ${LOOP_MIN ?? 6} --identity --md --readme\`.`,
+    `Regenerate with \`${cmd} --readme\`.`,
     '', ...out, ...(notes.length ? ['', ...notes.map((n) => `_${n}_`)] : []), '',
   ].join('\n');
   console.log(block);

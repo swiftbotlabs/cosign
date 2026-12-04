@@ -26,12 +26,13 @@ for (const r of shown) {
   if (r.status === 'executed') outcome = `executed ${when(s.executed_at).slice(11)}, got ${s.actual_out} vs ${p.expected_out} expected (${s.reconciliation?.deviation_pct}%)`;
   else if (r.status === 'refused_by_guard') outcome = `nothing scheduled: live quote ${r.live_quote?.out}`;
   else if (r.status === 'awaiting_owner') outcome = 'scheduled, waiting for the owner';
-  else if (r.status === 'rejected_by_owner') outcome = 'owner rejected; schedule withdrawn';
+  else if (r.status === 'rejected_by_owner') outcome = `**owner rejected** ${when(s.deleted?.at).slice(11)}: the agent deleted the schedule (ScheduleDelete), it never executed`;
   else if (r.status === 'expired') outcome = 'not co-signed within 30 min: the agent withdrew it';
   else if (r.status === 'not_scheduled') outcome = `passed, not scheduled: ${md(r.not_scheduled)}`;
   if (r.by === 'loop') decision = `${decision} (hourly loop)`;
   const seqs = r.trail.map((t) => t.seq).filter(Number.isFinite);
   const links = [s.id && `[schedule](${hs('schedule', s.id)})`, s.consensus && `[swap](${hs('transaction', s.consensus)})`,
+    /^0\.0\.\d+@\d+\.\d+$/.test(String(s.deleted?.tx || '')) && `[ScheduleDelete](${hs('transaction', s.deleted.tx)})`,
     seqs.length && `trail #${Math.min(...seqs)}${seqs.length > 1 ? `-#${Math.max(...seqs)}` : ''}`].filter(Boolean).join(', ');
   rows.push(`| ${when(r.created_at)} | \`${r.id}\` (${md(r.model)}) | ${decision} | ${guard} | ${outcome} | ${links} |`);
 }
