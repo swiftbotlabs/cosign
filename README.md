@@ -37,7 +37,7 @@ owner, and the rejection is on the trail (`--reject` requires one).
 ## The claims, checked: pinned output with HashScan links
 
 <!-- claims:start -->
-Output of `node scripts/verify-claims.mjs --loop 6 --identity --md`, run 2026-12-04T09:46:39Z against the public testnet mirror node: **18/18 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --md --readme`.
+Output of `node scripts/verify-claims.mjs --loop 6 --identity --md`, run 2026-12-04T09:58:54Z against the public testnet mirror node: **18/18 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --md --readme`.
 
 1. **PASS** Treasury [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) needs 2 of 2 keys: the agent's and the owner's  
    threshold 2 of 2 ECDSA keys; agent key (= account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)) 0273cb6ecc… is one, owner key 02c6f2691b… the other
