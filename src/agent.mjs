@@ -390,8 +390,17 @@ export async function settleAutonomous(client, id, { agentId = client.operatorAc
     await postOnce(client, rec, s, 'failed', 'autonomous', { id, ok: false, step: 'reimburse', error: `repayment ${A.reimburse_failed}: the SAUCE is in the treasury, the agent paid for it itself`, swap_tx: A.swap_tx });
     rec.status = 'autonomous_failed'; A.failed = 'reimburse'; save(rec); return rec;
   }
-  const left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
-  A.allowance_left_hbar = left?.remaining_hbar ?? null;
+  // The mirror node lags consensus by a few seconds: wait until it shows this move's debit, so the trail never reports a stale figure.
+  const before = Number(rec.allowance?.remaining_hbar);
+  const expectLeft = Number.isFinite(before) ? Math.round((before - p.amount) * 1e8) / 1e8 : null;
+  let left = null;
+  for (let i = 0; i < 12; i++) {
+    left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
+    if (expectLeft === null || (left && left.remaining_hbar <= expectLeft + 1e-8)) break;
+    await new Promise((r) => setTimeout(r, LIVE ? 5000 : 0));
+  }
+  if (expectLeft !== null && !(left && left.remaining_hbar <= expectLeft + 1e-8)) { A.allowance_left_hbar = expectLeft; A.allowance_left_source = 'computed: mirror node had not caught up'; }
+  else A.allowance_left_hbar = left?.remaining_hbar ?? null;
   const c = compare({ expected: p.expected_out, minimum: Number(A.min_out_raw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
   A.reconciliation = { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason };
   save(rec);
@@ -538,6 +547,14 @@ async function main() {
     }
     else if (cmd === 'policy') await switchPolicy(client, arg);
     else if (cmd === 'finish-auto') await finishAutonomous(client, arg);
+    else if (cmd === 'correct') {
+      // correct <trail seq> <field> <right value> <why...>: an append-only correction of a figure we posted (HCS messages cannot be edited)
+      const [seq, field, value, ...why] = process.argv.slice(3);
+      if (!/^\d+$/.test(seq || '') || !/^[a-z_]{1,40}$/.test(field || '') || !value || !why.length) throw new Error('usage: correct <seq> <field> <value> <why>');
+      const s = readState();
+      const r = LIVE ? await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'correction', body: { corrects_seq: Number(seq), field, value, why: why.join(' ').slice(0, 400) } }) : null;
+      log('correction', seq, field, value, r ? `trail seq ${r.seq ?? r.sequence ?? '?'}` : '(dry: nothing sent)');
+    }
     else if (cmd === 'risk-register') {
       // put the risk agent's public coordinates on Cosign's trail, after checking them on the ledger (its account key and topic submit key)
       const s = readState(); const r = readRiskCfg(); if (!r) throw new Error('no valid data/risk.json (run scripts/risk-agent.mjs create)');
