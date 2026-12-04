@@ -315,3 +315,6 @@ dialog::backdrop { background: rgba(5, 7, 8, 0.72); }
 .judge-drivers { margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
 .judge-drivers .drv { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--raise); color: var(--text-2); }
 .judge-drivers .drv:first-child { background: var(--wait-wash); color: var(--wait); font-weight: 600; }
+#judge-kv dt { flex: 0 0 auto; max-width: 42%; }
+#judge-kv dd { flex: 1 1 auto; min-width: 0; }
+#judge .h-row h2 { flex: 0 0 auto; }
