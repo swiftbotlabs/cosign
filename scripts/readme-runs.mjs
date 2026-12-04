@@ -29,9 +29,16 @@ for (const r of shown) {
   else if (r.status === 'rejected_by_owner') outcome = `**owner rejected** ${when(s.deleted?.at).slice(11)}: the agent deleted the schedule (ScheduleDelete), it never executed`;
   else if (r.status === 'expired') outcome = 'not co-signed within 30 min: the agent withdrew it';
   else if (r.status === 'not_scheduled') outcome = `passed, not scheduled: ${md(r.not_scheduled)}`;
+  else if (r.status === 'executed_autonomous') {
+    const a = r.autonomous || {};
+    outcome = `executed ${when(a.executed_at).slice(11)} **on the agent key alone** (allowance tier), got ${a.actual_out} vs ${p.expected_out} expected (${a.reconciliation?.deviation_pct}%); repaid from the allowance, ${a.allowance_left_hbar} HBAR left`;
+  }
   if (r.by === 'loop') decision = `${decision} (hourly loop)`;
   const seqs = r.trail.map((t) => t.seq).filter(Number.isFinite);
+  const au = r.status === 'executed_autonomous' ? (r.autonomous || {}) : {};
   const links = [s.id && `[schedule](${hs('schedule', s.id)})`, s.consensus && `[swap](${hs('transaction', s.consensus)})`,
+    /^\d+\.\d+$/.test(String(au.consensus || '')) && `[swap](${hs('transaction', au.consensus)})`,
+    /^0\.0\.\d+@\d+\.\d+$/.test(String(au.reimburse_tx || '')) && `[repayment](${hs('transaction', au.reimburse_tx)})`,
     /^0\.0\.\d+@\d+\.\d+$/.test(String(s.deleted?.tx || '')) && `[ScheduleDelete](${hs('transaction', s.deleted.tx)})`,
     seqs.length && `trail #${Math.min(...seqs)}${seqs.length > 1 ? `-#${Math.max(...seqs)}` : ''}`].filter(Boolean).join(', ');
   rows.push(`| ${when(r.created_at)} | \`${r.id}\` (${md(r.model)}) | ${decision} | ${guard} | ${outcome} | ${links} |`);

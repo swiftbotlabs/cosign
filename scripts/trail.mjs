@@ -34,6 +34,7 @@ if (!msgs.length) { console.error(`no messages on topic ${topic}`); process.exit
 
 const summary = (b) => {
   const t = b.type;
+  if (t === 'policy' && b.policy_file) return `policy ${clean(b.policy_file, 24)} ${clean(b.policy_hash, 12)}…${b.owner_sig ? ', signed by the owner key' : ''}`;
   if (t === 'policy') return `treasury ${clean(b.treasury, 20)} ${clean(b.threshold, 8)}, policy ${clean(b.policy_hash, 12)}…`;
   if (t === 'hold') return `HOLD, SAUCE ${b.share_pct ?? '?'}%${b.by === 'loop' ? ' (hourly loop)' : ''}: ${clean(Array.isArray(b.reasons) ? b.reasons[0] : '', 90)}`;
   if (t === 'expired') return `schedule ${clean(b.schedule, 20)} not co-signed within ${b.window_min} min: ${clean(b.note, 50)}`;
@@ -46,7 +47,12 @@ const summary = (b) => {
   if (t === 'approval') return `schedule ${clean(b.schedule, 20)} co-signed by ${clean(b.signed_by, 24)}: ${clean(b.swap, 20)}`;
   if (t === 'reconciliation') return `expected ${b.expected} got ${b.actual} (${b.deviation_pct}%) ${b.ok ? 'ok' : 'NOT OK'}${b.recheck ? ' [recheck]' : ''}`;
   if (t === 'deposit') return `${b.hbar} HBAR paid in from ${clean(b.from, 20)}`;
-  if (t === 'allowance') return `${b.amount} ${clean(b.token, 8)} router allowance, signed by ${clean(b.signed_by, 20)}`;
+  if (t === 'allowance') return b.spender
+    ? `${b.amount} ${clean(b.token, 8)} allowance to ${clean(b.spender, 30)}, signed by ${clean(b.signed_by, 20)}`
+    : `${b.amount} ${clean(b.token, 8)} router allowance, signed by ${clean(b.signed_by, 20)}`;
+  if (t === 'autonomous') return `${b.ok ? '' : 'FAILED '}swap ${b.amount ?? ''} ${clean(b.from, 6)}->${clean(b.to, 6)} on the agent key, out ${b.out ?? '?'} to ${clean(b.recipient, 20)}, repaid ${clean(b.reimburse_tx, 40)}`;
+  if (t === 'correction') return `corrects #${b.corrects_seq}: ${clean(b.field, 24)} = ${clean(b.value, 24)}`;
+  if (t === 'risk-agent') return `risk agent ${clean(b.account, 20)}, topic ${clean(b.topic, 20)}, ${b.price_hbar} HBAR per signal`;
   if (t === 'pause') return `paused: ${clean(b.reason, 80)}`;
   if (t === 'resume') return `resumed${b.why ? `: ${clean(b.why, 60)}` : ''}`;
   if (t === 'reject') return `owner rejected; schedule ${clean(b.schedule, 20)} withdrawn`;
