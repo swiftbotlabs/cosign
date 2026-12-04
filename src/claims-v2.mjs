@@ -4,6 +4,7 @@
 // signals (the payment names the signal, the signal verifies against the risk agent's registered key).
 import { PublicKey } from '@hiero-ledger/sdk';
 import { verifyRisk, riskPaymentMemo } from './risk.mjs';
+import { repayMemo } from './autonomy.mjs';
 
 const DECISION = ['proposal', 'refused', 'hold'];
 const b64 = (s) => { try { return Buffer.from(String(s || ''), 'base64').toString('utf8'); } catch { return ''; } };
@@ -55,7 +56,15 @@ export function checkAutonomous({ msg, swap, reimb, ids, tierMaxHbar, treasuryEv
         // the mirror lists net amounts: the agent (payer) receives the amount minus the fee it paid
         && aCredit && BigInt(aCredit.amount) + BigInt(reimb.charged_tx_fee ?? 0) === inRaw
         && Number(reimb.consensus_timestamp) > Number(swap?.tx?.consensus_timestamp || Infinity))],
+    ['the repayment\'s memo names this move and its swap', !!(reimb && b64(reimb.memo_base64) === repayMemo(b.id, b.swap_tx))],
   ];
+  return { ok: checks.every(([, ok]) => ok), checks };
+}
+
+/** No autonomous move is claimed twice: ids, swaps and repayments on the trail are all different (a double repayment cannot hide). */
+export function checkAutonomousUnique(bodies) {
+  const dup = (k) => { const v = bodies.map((b) => b?.[k]).filter((x) => x != null); return v.length !== new Set(v).size; };
+  const checks = [['each autonomous move, its swap and its repayment appear on the trail once', !dup('id') && !dup('swap_tx') && !dup('reimburse_tx')]];
   return { ok: checks.every(([, ok]) => ok), checks };
 }
 

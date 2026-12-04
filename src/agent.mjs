@@ -20,7 +20,7 @@ dns.setDefaultResultOrder('ipv4first');
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction } from '@hiero-ledger/sdk';
+import { AccountCreateTransaction, KeyList, Hbar, TopicCreateTransaction, TransactionId } from '@hiero-ledger/sdk';
 import { snapshot, quote, MIRROR, getJson, DEC, gasPriceTinybar } from './market.mjs';
 import { propose } from './brain.mjs';
 import { checkProposal, policyHash } from './policy.mjs';
@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { readSignals, signalsCompact } from './signals.mjs';
 import { planOptionsV2, differsFromBand, overrideBody } from './judgment.mjs';
 import { buyGasLimit } from './fees.mjs';
-import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas } from './autonomy.mjs';
+import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas, settleTx, findRepayments, repayMemo } from './autonomy.mjs';
 import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR } from './risk.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -242,6 +242,11 @@ async function doProposeV2(client, opts = {}) {
   const swap = guard.ok && proposal.action === 'swap';
   if (swap && !okShape) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'pair or amount not supported' });
   if (guard.ok && proposal.action === 'swap' && proposal.from === 'SAUCE' && !s.allowance_sauce) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'no router allowance for SAUCE yet (owner runs allow)' });
+  // R13: the option the model names must be the move it proposes (a swap copies one priced option; a hold names none)
+  const named = proposal?.option_id != null ? plan.options.find((o) => o.id === proposal.option_id) : null;
+  const tied = proposal?.action === 'hold' ? proposal.option_id == null
+    : !!(named && named.from === proposal.from && named.to === proposal.to && Math.abs(named.amount - proposal.amount) < 1e-9);
+  if (guard.ok && !tied) guard.ok = false, guard.violations.push({ rule: 'R13', msg: `option_id ${String(proposal?.option_id).slice(0, 24)} does not name the move proposed` });
   let simulation = null, blocked = null;
   if (guard.ok && proposal.action === 'swap' && s.treasury) {
     const minOutRaw = (BigInt(q.out_raw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
@@ -279,14 +284,17 @@ async function doProposeV2(client, opts = {}) {
     return rec;
   }
   // pay the risk agent for the signal this decision used (once per signal), before the decision cites it
+  // (each new signal is paid for once, when it is read for a decision: marked paid BEFORE sending, so a crash never pays twice; a
+  // payment whose outcome is unclear is checked on the ledger and is cited only if it succeeded)
   if (risk?.ok && !(s.risk_paid || []).includes(`${risk.topic}#${risk.seq}`)) {
-    try {
-      const memo = riskPaymentMemo(risk.topic, risk.seq);
-      const t = await submit(new TransferTransaction().addHbarTransfer(agentId, new Hbar(-RISK_PRICE_HBAR)).addHbarTransfer(risk.account, new Hbar(RISK_PRICE_HBAR)).setTransactionMemo(memo), client, 'risk payment');
-      rec.risk_payment = { tx: t.txId, hbar: RISK_PRICE_HBAR, memo, signal: `${risk.topic}#${risk.seq}` };
-      s.risk_paid = [...(s.risk_paid || []), `${risk.topic}#${risk.seq}`].slice(-500); writeState(s);
-      rec.v2.paid = t.txId;
-    } catch (e) { log('risk payment failed (decision goes on):', e.message); }
+    const memo = riskPaymentMemo(risk.topic, risk.seq);
+    const tx = new TransferTransaction().setTransactionId(TransactionId.generate(client.operatorAccountId)).addHbarTransfer(agentId, new Hbar(-RISK_PRICE_HBAR)).addHbarTransfer(risk.account, new Hbar(RISK_PRICE_HBAR)).setTransactionMemo(memo).freezeWith(client);
+    const txId = tx.transactionId.toString();
+    s.risk_paid = [...(s.risk_paid || []), `${risk.topic}#${risk.seq}`].slice(-500); writeState(s);
+    let ok = false;
+    try { await submit(tx, client, 'risk payment'); ok = true; }
+    catch (e) { const r = await settleTx(txId, { waitMs: 60_000 }); ok = r.state === 'done' && r.result === 'SUCCESS'; log('risk payment error:', String(e.message).slice(0, 80), '-> ledger:', r.state, r.result || ''); }
+    if (ok) { rec.risk_payment = { tx: txId, hbar: RISK_PRICE_HBAR, memo, signal: `${risk.topic}#${risk.seq}` }; rec.v2.paid = txId; }
   }
   save(rec);
   rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: trailType(rec), body: trailSummary(rec) }));
@@ -306,71 +314,108 @@ async function doProposeV2(client, opts = {}) {
 /**
  * An autonomous move (R11): the agent's own swap pays the SAUCE to the treasury; only if it succeeded, the agent pays itself back from the
  * treasury's allowance (approved transfer). Then the result is reconciled against the ledger and posted, like a co-signed move.
+ * Crash-safe: each transaction's id is saved BEFORE it is submitted, and every later step reads the ledger first (settleAutonomous),
+ * so a rerun never sends a second swap or a second repayment.
  */
 async function runAutonomous(client, rec, { q, agentId }) {
   const s = readState(); const p = rec.proposal;
   const { tx, amountInRaw, minOutRaw } = await buildAutonomousBuy({ client, agentKey: keys.agent, treasury: s.treasury, proposal: { ...p, memo: `Cosign ${rec.id}: autonomous buy for the treasury` }, liveQuoteRaw: q.out_raw, gas: rec.fee_inputs.buy_gas_limit });
-  const fail = async (step, err) => {
-    rec.status = 'autonomous_failed'; rec.autonomous = { ...(rec.autonomous || {}), failed: step, error: String(err).slice(0, 160) };
-    rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id: rec.id, ok: false, step, error: String(err).slice(0, 120), swap_tx: rec.autonomous?.swap_tx ?? null } }));
-    save(rec); log(rec.id, 'autonomous move failed at', step, String(err).slice(0, 120)); return rec;
-  };
-  let sw;
-  try { sw = await submit(tx, client, 'autonomous swap'); } catch (e) { return fail('swap', e.message); }
-  rec.autonomous = { swap_tx: sw.txId, amount_in_raw: amountInRaw.toString(), min_out_raw: minOutRaw.toString(), gas: rec.fee_inputs.buy_gas_limit };
+  rec.autonomous = { swap_tx: tx.transactionId.toString(), swap_sent: false, amount_in_raw: amountInRaw.toString(), min_out_raw: minOutRaw.toString(), gas: rec.fee_inputs.buy_gas_limit };
   save(rec);
-  const got = await receivedInTx({ scheduledTxId: sw.txId, token: 'SAUCE' });
-  if (got.result !== 'SUCCESS') return fail('swap', `swap ${got.result}`);
-  Object.assign(rec.autonomous, { executed_at: got.executed_at, consensus: got.consensus, actual_out: got.received, gas_used: got.gas_used });
-  let rb;
-  try {
-    rb = await submit(await buildReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw, memo: `Cosign ${rec.id}: repay ${sw.txId}` }), client, 'approved reimbursement');
-  } catch (e) {
-    // the SAUCE is in the treasury already: the move counts for R3/R5; the agent paid for it itself
-    s.history.push({ at: Date.now(), hbar_value: p.amount, id: rec.id, route: 'autonomous' }); writeState(s);
-    return fail('reimburse', `${e.message} (the agent paid for the treasury's SAUCE itself)`);
+  try { await submit(tx, client, 'autonomous swap'); rec.autonomous.swap_sent = true; save(rec); }
+  catch (e) { log(rec.id, 'swap submit error (reading the ledger before anything else):', String(e.message).slice(0, 160)); }
+  try { return await settleAutonomous(client, rec.id, { agentId }); }
+  catch (e) { log(rec.id, 'autonomous move not settled yet:', String(e.message).slice(0, 160), '-> node src/agent.mjs finish-auto', rec.id); return readRec(rec.id); }
+}
+
+const readRec = (id) => JSON.parse(fs.readFileSync(recFile(id)));
+/** Post a trail message for an autonomous move once: a rerun after a crash skips what is already on the trail. */
+const postOnce = async (client, rec, s, key, type, body) => {
+  rec.autonomous.posted = rec.autonomous.posted || {};
+  if (rec.autonomous.posted[key]) return;
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type, body }));
+  rec.autonomous.posted[key] = true; save(rec);
+};
+
+/**
+ * Bring an autonomous move to its end from what the LEDGER says (used right after the swap, and by `finish-auto` after a crash):
+ * swap failed or never reached consensus -> closed as failed; swap succeeded -> counted for R3/R5, repaid ONCE (the saved repayment id
+ * and any approved treasury debit whose memo names this move are checked first), reconciled and posted. Throws (and changes nothing)
+ * while the ledger cannot tell yet.
+ */
+export async function settleAutonomous(client, id, { agentId = client.operatorAccountId.toString(), waitMs = 300_000 } = {}) {
+  const s = readState(); const rec = readRec(id); const p = rec.proposal; const A = rec.autonomous;
+  if (rec.status !== 'autonomous_pending' || !A?.swap_tx) throw new Error(`proposal ${id} is ${rec.status}, not an autonomous move in progress`);
+  const sw = await settleTx(A.swap_tx, { waitMs });
+  if (sw.state === 'unknown') throw new Error(`the ledger cannot tell yet whether swap ${A.swap_tx} ran; try again in a few minutes`);
+  if (sw.state === 'absent' || sw.result !== 'SUCCESS') {
+    const why = sw.state === 'absent' ? 'never reached consensus' : `swap ${sw.result}`;
+    await postOnce(client, rec, s, 'failed', 'autonomous', { id, ok: false, step: 'swap', error: why, swap_tx: sw.state === 'absent' ? null : A.swap_tx });
+    rec.status = 'autonomous_failed'; A.failed = 'swap'; A.error = why; save(rec); log(id, 'autonomous swap', why, '(nothing to repay)'); return rec;
   }
-  rec.autonomous.reimburse_tx = rb.txId;
+  const got = await receivedInTx({ scheduledTxId: A.swap_tx, token: 'SAUCE' });
+  if (got.result !== 'SUCCESS') throw new Error(`swap ${A.swap_tx}: ledger says SUCCESS but its contract result says ${got.result}`);
+  Object.assign(A, { executed_at: got.executed_at, consensus: got.consensus, actual_out: got.received, gas_used: got.gas_used });
+  if (!s.history.some((h) => h.id === id)) { s.history.push({ at: Date.parse(got.executed_at) || Date.now(), hbar_value: p.amount, id, route: 'autonomous' }); writeState(s); }
+  save(rec);
+
+  // the repayment: at most one, ever
+  if (!A.reimburse_tx_ok) {
+    let done = null;
+    if (A.reimburse_tx) {
+      const r = await settleTx(A.reimburse_tx, { waitMs });
+      if (r.state === 'unknown') throw new Error(`the ledger cannot tell yet whether repayment ${A.reimburse_tx} ran; try again in a few minutes`);
+      if (r.state === 'done' && r.result === 'SUCCESS') done = A.reimburse_tx;
+    }
+    if (!done) {
+      const found = await findRepayments({ id, treasury: s.treasury, sinceTs: got.consensus }); // throws if unreadable: no repayment then
+      if (found.length) done = found[0].transaction_id;
+    }
+    if (done) { A.reimburse_tx_ok = true; if (!A.reimburse_tx) A.reimburse_tx = done; save(rec); }
+    else if (A.reimburse_failed) {
+      // the network refused it once (e.g. allowance used up): the agent paid for the treasury's SAUCE itself; do not keep trying
+    } else {
+      const rb = await buildReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw: BigInt(A.amount_in_raw), memo: repayMemo(id, A.swap_tx) });
+      A.reimburse_tx = rb.transactionId.toString(); save(rec);
+      try { await submit(rb, client, 'approved reimbursement'); A.reimburse_tx_ok = true; save(rec); }
+      catch (e) {
+        const r = await settleTx(A.reimburse_tx, { waitMs });
+        if (r.state === 'done' && r.result === 'SUCCESS') { A.reimburse_tx_ok = true; save(rec); }
+        else if (r.state === 'unknown') throw new Error(`repayment ${A.reimburse_tx} sent, outcome not on the ledger yet (${String(e.message).slice(0, 80)})`);
+        else { A.reimburse_failed = r.state === 'absent' ? 'never reached consensus' : r.result; save(rec); }
+      }
+    }
+  }
+  if (!A.reimburse_tx_ok && A.reimburse_failed) {
+    await postOnce(client, rec, s, 'failed', 'autonomous', { id, ok: false, step: 'reimburse', error: `repayment ${A.reimburse_failed}: the SAUCE is in the treasury, the agent paid for it itself`, swap_tx: A.swap_tx });
+    rec.status = 'autonomous_failed'; A.failed = 'reimburse'; save(rec); return rec;
+  }
   const left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
-  rec.autonomous.allowance_left_hbar = left?.remaining_hbar ?? null;
-  const c = compare({ expected: p.expected_out, minimum: Number(minOutRaw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
-  rec.status = 'executed_autonomous';
-  rec.autonomous.reconciliation = { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason };
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id: rec.id, ok: true, amount: p.amount, from: p.from, to: p.to, out: got.received, recipient: s.treasury, swap_tx: sw.txId, reimburse_tx: rb.txId, signed_by: 'agent only (R11 tier)', allowance_left: rec.autonomous.allowance_left_hbar } }));
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id: rec.id, result: 'SUCCESS', expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok } }));
-  s.history.push({ at: Date.now(), hbar_value: p.amount, id: rec.id, route: 'autonomous' });
-  if (!c.ok) { s.paused = { at: new Date().toISOString(), reason: c.reason, id: rec.id }; rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'pause', body: { id: rec.id, reason: c.reason } })); }
-  writeState(s); save(rec); log(rec.id, 'executed autonomously', JSON.stringify(rec.autonomous));
+  A.allowance_left_hbar = left?.remaining_hbar ?? null;
+  const c = compare({ expected: p.expected_out, minimum: Number(A.min_out_raw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
+  A.reconciliation = { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason };
+  save(rec);
+  await postOnce(client, rec, s, 'auto', 'autonomous', { id, ok: true, amount: p.amount, from: p.from, to: p.to, out: got.received, recipient: s.treasury, swap_tx: A.swap_tx, reimburse_tx: A.reimburse_tx, signed_by: 'agent only (R11 tier)', allowance_left: A.allowance_left_hbar });
+  await postOnce(client, rec, s, 'recon', 'reconciliation', { id, result: 'SUCCESS', expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok });
+  if (!c.ok) {
+    const st = readState(); st.paused = { at: new Date().toISOString(), reason: c.reason, id }; writeState(st);
+    await postOnce(client, rec, st, 'pause', 'pause', { id, reason: c.reason });
+  }
+  rec.status = 'executed_autonomous'; save(rec); log(id, 'executed autonomously', JSON.stringify(A));
   return rec;
 }
 
-/** Autonomous moves that started but did not finish (the process died between the swap and the reimbursement). */
+/** Autonomous moves that started but did not finish (cut off anywhere after the swap was built). */
 export function listInterrupted() {
   return fs.readdirSync(PROPS).filter((f) => /^p-[a-z0-9-]{1,40}\.json$/.test(f))
     .map((f) => JSON.parse(fs.readFileSync(new URL(f, PROPS))))
     .filter((r) => r.status === 'autonomous_pending' && r.autonomous?.swap_tx);
 }
 
-/** Finish an interrupted autonomous move from the ledger: a swap that succeeded is reimbursed and posted; one that failed is closed. */
+/** `finish-auto <id>`: settle an interrupted autonomous move from the ledger (never a second swap, never a second repayment). */
 async function finishAutonomous(client, id) {
-  const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
-  if (rec.status !== 'autonomous_pending' || !rec.autonomous?.swap_tx) throw new Error(`proposal ${id} is ${rec.status}, not an interrupted autonomous move`);
-  const got = await receivedInTx({ scheduledTxId: rec.autonomous.swap_tx, token: 'SAUCE' });
-  if (got.result !== 'SUCCESS') {
-    rec.status = 'autonomous_failed';
-    rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id, ok: false, step: 'swap', error: `swap ${got.result}`, swap_tx: rec.autonomous.swap_tx } }));
-    save(rec); log(id, 'closed: swap', got.result); return;
-  }
-  const agentId = client.operatorAccountId.toString(); const p = rec.proposal;
-  const rb = await submit(await buildReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw: BigInt(rec.autonomous.amount_in_raw), memo: `Cosign ${id}: repay ${rec.autonomous.swap_tx}` }), client, 'approved reimbursement');
-  const left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
-  const c = compare({ expected: p.expected_out, minimum: Number(rec.autonomous.min_out_raw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
-  Object.assign(rec.autonomous, { executed_at: got.executed_at, consensus: got.consensus, actual_out: got.received, gas_used: got.gas_used, reimburse_tx: rb.txId, allowance_left_hbar: left?.remaining_hbar ?? null, reconciliation: { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason } });
-  rec.status = 'executed_autonomous';
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id, ok: true, amount: p.amount, from: p.from, to: p.to, out: got.received, recipient: s.treasury, swap_tx: rec.autonomous.swap_tx, reimburse_tx: rb.txId, signed_by: 'agent only (R11 tier)', allowance_left: rec.autonomous.allowance_left_hbar, finished_late: true } }));
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, result: 'SUCCESS', expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok } }));
-  if (!s.history.some((h) => h.id === id)) s.history.push({ at: Date.now(), hbar_value: p.amount, id, route: 'autonomous' });
-  writeState(s); save(rec); log(id, 'finished', JSON.stringify(rec.autonomous));
+  const rec = await settleAutonomous(client, id, { waitMs: 60_000 });
+  log(id, 'settled:', rec.status);
 }
 
 /** The owner switches the policy: the owner key signs the new policy hash, the agent posts it on the trail, then state records it. */

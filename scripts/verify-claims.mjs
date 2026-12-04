@@ -21,7 +21,7 @@ import { policyHash } from '../src/policy.mjs';
 import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
 import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
-import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
+import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
@@ -150,15 +150,46 @@ for (const s of msgs.filter((m) => m.body?.type === 'scheduled')) {
 }
 claim(executed.length >= 3, `At least 3 model-chosen swaps executed with both keys`, `${executed.length} executed: ${executed.map((e) => e.id).join(', ')}`);
 
+// 5b autonomous moves (policy v2, R11): the agent's own swap paid the treasury, then one approved repayment of exactly its input
+const autos = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === true);
+const autoFails = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === false);
+const grants = msgs.filter((m) => m.body?.type === 'allowance' && m.body.token === 'HBAR');
+const treasuryEvm = longZero(COSIGN.treasury);
+const autoExec = [];
+for (const a of autos) {
+  try {
+    const sid = mirrorTxId(a.body.swap_tx), rid = mirrorTxId(a.body.reimburse_tx);
+    const swapTx = sid ? (await getJson(`${MIRROR}/api/v1/transactions/${sid}`)).transactions?.find((t) => t.name === 'CONTRACTCALL') : null;
+    let result = null;
+    if (swapTx) {
+      const cr = await getJson(`${MIRROR}/api/v1/contracts/results/${sid}`);
+      const [calls] = router.decodeFunctionData('multicall', cr.function_parameters);
+      const [p] = router.decodeFunctionData('exactInput', calls[0]);
+      const [res] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], cr.call_result);
+      result = { recipient: p.recipient, amountInRaw: p.amountIn.toString(), outRaw: AbiCoder.defaultAbiCoder().decode(['uint256'], res[0])[0].toString() };
+    }
+    const reimb = rid ? (await getJson(`${MIRROR}/api/v1/transactions/${rid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') : null;
+    const pol = POLICIES[chain.hashAt(a.seq)] || policyV2;
+    const c = checkAutonomous({ msg: a, swap: swapTx ? { tx: swapTx, result } : null, reimb, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, router: IDS.router }, tierMaxHbar: pol.autonomy?.max_move_hbar ?? 0, treasuryEvm });
+    const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+    claim(c.ok, `Autonomous move for ${safe(a.body.id)}: ${safe(a.body.amount)} HBAR -> ${safe(a.body.out)} SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance`,
+      `swap ${swapTx ? L('CONTRACTCALL', `https://hashscan.io/testnet/transaction/${swapTx.consensus_timestamp}`) : 'not found'} ${swapTx ? T(swapTx.consensus_timestamp) : ''} sent by ${ACC(COSIGN.agent)}, recipient ${result ? (String(result.recipient).toLowerCase() === treasuryEvm ? 'treasury' : safe(result.recipient)) : '?'}; ` +
+      `repaid by ${reimb ? L('approved transfer', `https://hashscan.io/testnet/transaction/${reimb.consensus_timestamp}`) : 'no transfer found'} ${reimb ? T(reimb.consensus_timestamp) : ''}; trail ${S(a.seq)}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+    if (c.ok) autoExec.push({ id: a.body.id, at: Number(swapTx.consensus_timestamp) * 1000, hbar: a.body.amount, rid, policy: pol, route: 'autonomous' });
+  } catch (e) { claim(false, `Autonomous move for ${safe(a.body.id)}: read back from the mirror node`, `could not read or decode it: ${safe(String(e.message).slice(0, 160))}`); }
+}
+
 // 6 the policy limits held on what actually executed (amounts from the ledger, times from consensus)
 // limits of the policy each move was proposed under (v1 for the moves before a switch to v2); autonomous moves count toward R3/R5 too
 const Lm = policy.limits;
-const per = executed.every((e) => e.hbar <= e.policy.limits.max_per_move_hbar);
-const day = executed.every((e) => executed.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= e.policy.limits.max_per_day_hbar);
-const gaps = executed.slice(1).map((e, i) => (e.at - executed[i].at) / 60e3);
-claim(executed.length > 0 && per && day && gaps.every((g) => g >= Lm.cooldown_minutes),
+const moves = [...executed, ...autoExec].sort((x, y) => x.at - y.at);
+const per = moves.every((e) => e.hbar <= e.policy.limits.max_per_move_hbar);
+const day = moves.every((e) => moves.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= e.policy.limits.max_per_day_hbar);
+const gaps = moves.slice(1).map((e, i) => (e.at - moves[i].at) / 60e3);
+const gapsOk = moves.slice(1).every((e, i) => gaps[i] >= e.policy.limits.cooldown_minutes);
+claim(executed.length > 0 && per && day && gapsOk,
   `Executed moves stayed inside the policy: <= ${Lm.max_per_move_hbar} HBAR each (R2), <= ${Lm.max_per_day_hbar} HBAR per 24 h (R3), >= ${Lm.cooldown_minutes} min apart (R5)`,
-  `HBAR value per move ${executed.map((e) => e.hbar.toFixed(4)).join(', ')}; minutes between moves ${gaps.map((g) => g.toFixed(0)).join(', ')}`);
+  `HBAR value per move ${moves.map((e) => `${e.hbar.toFixed(4)}${e.route ? ' (autonomous)' : ''}`).join(', ')}; minutes between moves ${gaps.map((g) => g.toFixed(0)).join(', ')}; limits of the policy each move was made under`);
 
 // 7 refusals: on the record, and never scheduled
 const refused = msgs.filter((m) => m.body?.type === 'refused');
@@ -190,33 +221,6 @@ if (args.includes('--reject')) claim(rejects.length >= 1, 'At least one owner re
 else if (!rejects.length) note('INFO  no owner rejection on the trail yet (checked when one exists; --reject requires one)', 'No owner rejection on the trail yet (it is checked when one exists; `--reject` requires one).');
 
 // 7c policy v2: autonomous moves, the allowance cap, overrides, paid risk signals (checked whenever they are on the trail)
-const autos = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === true);
-const autoFails = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === false);
-const grants = msgs.filter((m) => m.body?.type === 'allowance' && m.body.token === 'HBAR');
-const treasuryEvm = longZero(COSIGN.treasury);
-const autoExec = [];
-for (const a of autos) {
-  try {
-    const sid = mirrorTxId(a.body.swap_tx), rid = mirrorTxId(a.body.reimburse_tx);
-    const swapTx = sid ? (await getJson(`${MIRROR}/api/v1/transactions/${sid}`)).transactions?.find((t) => t.name === 'CONTRACTCALL') : null;
-    let result = null;
-    if (swapTx) {
-      const cr = await getJson(`${MIRROR}/api/v1/contracts/results/${sid}`);
-      const [calls] = router.decodeFunctionData('multicall', cr.function_parameters);
-      const [p] = router.decodeFunctionData('exactInput', calls[0]);
-      const [res] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], cr.call_result);
-      result = { recipient: p.recipient, amountInRaw: p.amountIn.toString(), outRaw: AbiCoder.defaultAbiCoder().decode(['uint256'], res[0])[0].toString() };
-    }
-    const reimb = rid ? (await getJson(`${MIRROR}/api/v1/transactions/${rid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') : null;
-    const pol = POLICIES[chain.hashAt(a.seq)] || policyV2;
-    const c = checkAutonomous({ msg: a, swap: swapTx ? { tx: swapTx, result } : null, reimb, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, router: IDS.router }, tierMaxHbar: pol.autonomy?.max_move_hbar ?? 0, treasuryEvm });
-    const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
-    claim(c.ok, `Autonomous move for ${safe(a.body.id)}: ${safe(a.body.amount)} HBAR -> ${safe(a.body.out)} SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance`,
-      `swap ${swapTx ? L('CONTRACTCALL', `https://hashscan.io/testnet/transaction/${swapTx.consensus_timestamp}`) : 'not found'} ${swapTx ? T(swapTx.consensus_timestamp) : ''} sent by ${ACC(COSIGN.agent)}, recipient ${result ? (String(result.recipient).toLowerCase() === treasuryEvm ? 'treasury' : safe(result.recipient)) : '?'}; ` +
-      `repaid by ${reimb ? L('approved transfer', `https://hashscan.io/testnet/transaction/${reimb.consensus_timestamp}`) : 'no transfer found'} ${reimb ? T(reimb.consensus_timestamp) : ''}; trail ${S(a.seq)}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
-    if (c.ok) autoExec.push({ id: a.body.id, at: Number(swapTx.consensus_timestamp) * 1000, hbar: a.body.amount, rid });
-  } catch (e) { claim(false, `Autonomous move for ${safe(a.body.id)}: read back from the mirror node`, `could not read or decode it: ${safe(String(e.message).slice(0, 160))}`); }
-}
 if (autoFails.length) note(`INFO  autonomous moves that failed and were posted as failed: ${autoFails.map((m) => `#${m.seq}`).join(', ')}`, `Autonomous moves posted as failed: ${autoFails.map((m) => S(m.seq)).join(', ')}.`);
 if (grants.length || autos.length || AUTO_MIN != null) {
   const al = (await getJson(`${MIRROR}/api/v1/accounts/${COSIGN.treasury}/allowances/crypto?spender.id=${COSIGN.agent}`)).allowances?.find((x) => x.spender === COSIGN.agent) || null;
@@ -228,6 +232,8 @@ if (grants.length || autos.length || AUTO_MIN != null) {
   }
   const reimbIds = new Set(autos.map((a) => mirrorTxId(a.body.reimburse_tx)).filter(Boolean));
   const c = checkAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, tierMaxHbar: policyV2.autonomy.max_move_hbar, capHbar: policyV2.autonomy.max_allowance_hbar });
+  const u = checkAutonomousUnique(autos.map((m) => m.body));
+  if (!u.ok) c.ok = false, c.checks.push(...u.checks.filter(([, ok]) => !ok));
   const lastGrant = grants.at(-1);
   const grantMatches = !!(al && lastGrant && Math.round(lastGrant.body.amount * 1e8) === al.amount_granted);
   const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);

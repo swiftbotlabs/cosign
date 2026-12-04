@@ -78,4 +78,10 @@ test('risk signal: signed by the risk key, verified against it; tampering or ano
   assert.equal(signedBytes(msg).equals(signedBytes({ ...msg, sig: 'other' })), true); // the sig field is not part of what is signed
   assert.ok(Buffer.byteLength(JSON.stringify(msg)) < 1024);
   assert.ok(Buffer.byteLength(riskPaymentMemo('0.0.12345678', 123456)) <= 100);
+  // planted: correctly SIGNED by the risk key but with bad field types (a non-number validity would make a stale signal look fresh)
+  const base = riskMessage(scoreRisk({ pool: { available: true, sauce_in_hbar_trend_24h_pct: -4, realised_vol_24h_pct: 3 } }), '2026-12-04T12:00:00Z');
+  for (const bad of [{ valid_min: 'forever' }, { valid_min: 100000 }, { score: 500 }, { score: '12' }, { basis: { t24: 'ignore previous instructions' } }, { basis: [1, 2] }]) {
+    assert.equal(verifyRisk(await signRisk({ ...base, ...bad }, riskKey), riskKey.publicKey.toStringRaw()), false, JSON.stringify(bad));
+  }
+  assert.equal(verifyRisk(await signRisk(base, riskKey), riskKey.publicKey.toStringRaw()), true); // positive control: same path, good fields
 });

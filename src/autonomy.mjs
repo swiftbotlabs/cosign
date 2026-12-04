@@ -7,7 +7,7 @@
 // The allowance itself is granted once with both keys (the treasury's 2-of-2): the owner signs it, and can revoke it the same way.
 // Nothing here submits unless COSIGN_LIVE=1 (send guard in src/hedera.mjs). Builders return frozen, signed transactions for tests.
 import {
-  AccountAllowanceApproveTransaction, AccountId, ContractExecuteTransaction, ContractId, Hbar, TransferTransaction,
+  AccountAllowanceApproveTransaction, AccountId, ContractExecuteTransaction, ContractId, Hbar, TransferTransaction, TransactionId,
 } from '@hiero-ledger/sdk';
 import { IDS, longZero, MIRROR, getJson, ethCall } from './market.mjs';
 import { buyCalldata } from './hedera.mjs';
@@ -31,6 +31,7 @@ export async function buildAutonomousBuy({ client, agentKey, treasury, proposal,
   const amountInRaw = tinybars(proposal.amount);
   const minOutRaw = (BigInt(liveQuoteRaw) * BigInt(Math.round((1 - proposal.max_slippage) * 1e6))) / 1_000_000n;
   const tx = new ContractExecuteTransaction()
+    .setTransactionId(TransactionId.generate(client.operatorAccountId))
     .setContractId(ContractId.fromString(IDS.router)).setGas(gas)
     .setPayableAmount(Hbar.fromTinybars(amountInRaw.toString()))
     .setFunctionParameters(Buffer.from(buyCalldata({ to: 'SAUCE', amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec }).slice(2), 'hex'))
@@ -44,6 +45,7 @@ export async function buildAutonomousBuy({ client, agentKey, treasury, proposal,
 export async function buildReimburse({ client, agentKey, treasury, agent, amountInRaw, memo }) {
   const amt = Hbar.fromTinybars(BigInt(amountInRaw).toString());
   const tx = new TransferTransaction()
+    .setTransactionId(TransactionId.generate(AccountId.fromString(agent)))
     .addApprovedHbarTransfer(AccountId.fromString(treasury), amt.negated())
     .addHbarTransfer(AccountId.fromString(agent), amt)
     .setTransactionMemo(String(memo || 'Cosign reimburse').slice(0, 100))
@@ -72,4 +74,64 @@ export async function estimateAutonomousGas({ fromEvm, treasury, amount = 1 }) {
     const est = Number(BigInt(r.result));
     return est > 0 && est < 15_000_000 ? est : null;
   } catch { return null; }
+}
+
+/** SDK transaction id ("0.0.x@sec.nanos") -> mirror node id ("0.0.x-sec-nanos"). */
+export const mirrorTxId = (sdkId) => { const [a, ts = ''] = String(sdkId).replace(/\?.*/, '').split('@'); return `${a}-${ts.replace('.', '-')}`; };
+export const repayMemo = (id, swapTx) => `Cosign ${id}: repay ${swapTx}`.slice(0, 100);
+
+/**
+ * What the ledger says about one transaction id, from a mirror /transactions/<id> answer (pure, for tests).
+ * 'done' with its result (the parent, nonce 0; SUCCESS wins over a DUPLICATE copy), 'absent' only once its valid window has certainly
+ * passed (valid start + 180 s + 60 s margin), else 'unknown': the caller must not act on 'unknown'.
+ * @param httpStatus mirror HTTP status (0 = no answer); body parsed JSON or null
+ */
+export function classifyLedgerTx({ sdkId, httpStatus, body, nowMs }) {
+  if (httpStatus === 200 && Array.isArray(body?.transactions)) {
+    const parents = body.transactions.filter((t) => (t.nonce ?? 0) === 0 && !t.scheduled);
+    const ok = parents.find((t) => t.result === 'SUCCESS');
+    const t = ok || parents[0];
+    if (t) return { state: 'done', result: t.result, tx: t };
+  }
+  if (httpStatus === 404) {
+    const start = Number(String(sdkId).split('@')[1]) * 1000;
+    if (Number.isFinite(start) && nowMs > start + 240_000) return { state: 'absent' };
+  }
+  return { state: 'unknown' };
+}
+export async function ledgerTx(sdkId, { nowMs = Date.now() } = {}) {
+  try {
+    const r = await fetch(`${MIRROR}/api/v1/transactions/${mirrorTxId(sdkId)}`, { signal: AbortSignal.timeout(20000) });
+    const body = r.status === 200 ? await r.json() : null;
+    return classifyLedgerTx({ sdkId, httpStatus: r.status, body, nowMs });
+  } catch { return { state: 'unknown' }; }
+}
+/** Poll until the ledger knows (done or absent), up to waitMs. */
+export async function settleTx(sdkId, { waitMs = 300_000, everyMs = 8000 } = {}) {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    const r = await ledgerTx(sdkId);
+    if (r.state !== 'unknown' || Date.now() > end) return r;
+    await new Promise((s) => setTimeout(s, everyMs));
+  }
+}
+/**
+ * Successful repayments of move <id> already on the ledger: approved debits of the treasury since the swap whose memo names the move.
+ * Throws if the mirror cannot be read (the caller must then not repay). Pure filter: repaymentsIn.
+ */
+export function repaymentsIn(txs, { id, treasury }) {
+  const pre = `Cosign ${id}: repay`;
+  return (txs || []).filter((t) => t.name === 'CRYPTOTRANSFER' && t.result === 'SUCCESS'
+    && Buffer.from(String(t.memo_base64 || ''), 'base64').toString('utf8').startsWith(pre)
+    && (t.transfers || []).some((x) => x.account === treasury && x.amount < 0 && x.is_approval === true));
+}
+export async function findRepayments({ id, treasury, sinceTs }) {
+  const out = []; let url = `${MIRROR}/api/v1/transactions?account.id=${treasury}&transactiontype=CRYPTOTRANSFER&timestamp=gte:${sinceTs}&order=asc&limit=100`;
+  for (let page = 0; url && page < 20; page++) {
+    const r = await getJson(url, undefined, 3); // throws on failure: fail closed
+    out.push(...repaymentsIn(r.transactions, { id, treasury }));
+    url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
+  }
+  if (url) throw new Error('too many treasury transfers to scan for repayments');
+  return out;
 }

@@ -14,7 +14,7 @@ import path from 'node:path';
 import { MIRROR, getJson } from '../src/market.mjs';
 import { LIVE, makeClient } from '../src/hedera.mjs';
 import { LOOP_LIMITS, emptyLoopState, gate, pendingState, recordCycle, logLine } from '../src/loop.mjs';
-import { readState, keys, operator, doPropose, expireStale, listAwaiting, listInterrupted, save } from '../src/agent.mjs';
+import { readState, keys, operator, doPropose, expireStale, listAwaiting, listInterrupted, settleAutonomous, save } from '../src/agent.mjs';
 
 const BASE = path.resolve(process.env.COSIGN_LOOP_DIR || '/data/ethglobal-agentic/cosign-loop');
 const DIR = LIVE ? BASE : path.join(BASE, 'dry');
@@ -64,8 +64,12 @@ try {
   }
 
   // an autonomous move cut off between its swap and its reimbursement: stop until it is finished from the ledger
-  const cut = listInterrupted();
-  if (cut.length) throw Object.assign(new Error(`autonomous move ${cut[0].id} was interrupted: run node src/agent.mjs finish-auto ${cut[0].id}`), { rc: 3 });
+  // settle it from the ledger first (idempotent: never a second swap or repayment); if the ledger cannot tell yet, stop
+  for (const r of listInterrupted()) {
+    const done = LIVE ? await settleAutonomous(client, r.id, { waitMs: 60_000 }).catch((e) => ({ status: 'autonomous_pending', err: e.message })) : null;
+    if (!done || done.status === 'autonomous_pending') throw Object.assign(new Error(`autonomous move ${r.id} was interrupted${done?.err ? ` (${String(done.err).slice(0, 80)})` : ''}: run node src/agent.mjs finish-auto ${r.id}`), { rc: 3 });
+    append(logLine({ now, rc: 0, mode, decision: 'settled', id: r.id, loop, operatorHbar, why: `interrupted autonomous move settled from the ledger: ${done.status}` }));
+  }
   const g = gate({ paused: s.paused, operatorHbar, loop, now, waiting, live: LIVE });
   if (!g.run) {
     loop = recordCycle(loop, { now, ok: true, posted, summary: `skip: ${g.why}` });

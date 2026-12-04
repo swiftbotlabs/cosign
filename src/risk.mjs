@@ -43,6 +43,11 @@ export async function signRisk(body, key) { return { ...body, sig: Buffer.from(a
 export function verifyRisk(body, publicKeyHex) {
   try {
     if (!body || body.app !== 'cosign-risk' || body.type !== 'signal' || !REGIMES.includes(body.regime) || typeof body.sig !== 'string' || !/^[0-9a-f]{128}$/.test(body.sig)) return false;
+    // field types too: these values reach the prompt and the trail
+    if (!(body.score === null || (Number.isInteger(body.score) && body.score >= 0 && body.score <= 100))) return false;
+    if (!(Number.isFinite(body.valid_min) && body.valid_min > 0 && body.valid_min <= RISK_VALID_MIN)) return false;
+    if (body.basis != null && (typeof body.basis !== 'object' || Array.isArray(body.basis) || Object.keys(body.basis).length > 12
+      || !Object.entries(body.basis).every(([k, v]) => /^[a-z0-9_]{1,40}$/.test(k) && (v == null || Number.isFinite(v))))) return false;
     return PublicKey.fromStringECDSA(publicKeyHex).verify(signedBytes(body), Buffer.from(body.sig, 'hex'));
   } catch { return false; }
 }
@@ -64,7 +69,7 @@ export async function readRiskSignal(cfg, now = Date.now()) {
       if (m.payer_account_id !== cfg.account) return { ok: false, why: `newest signal paid by ${m.payer_account_id}, not the risk agent` };
       if (!verifyRisk(body, cfg.public_key)) return { ok: false, why: `signal #${m.sequence_number}: bad signature` };
       const age = (now / 1000 - Number(String(m.consensus_timestamp).split('.')[0])) / 60;
-      if (age > Math.min(RISK_VALID_MIN, body.valid_min ?? RISK_VALID_MIN)) return { ok: false, why: `newest signal #${m.sequence_number} is ${Math.round(age)} min old` };
+      if (!(age <= Math.min(RISK_VALID_MIN, body.valid_min))) return { ok: false, why: `newest signal #${m.sequence_number} is ${Math.round(age)} min old` };
       return { ok: true, regime: body.regime, score: body.score, basis: body.basis, seq: m.sequence_number, ts: m.consensus_timestamp, age_min: Math.round(age), topic: cfg.topic, account: cfg.account };
     }
     return { ok: false, why: 'no signal on the risk topic yet' };

@@ -32,6 +32,15 @@ test('trend sign: SAUCE per HBAR falling from 50 to 45 means SAUCE gained ~11% a
   assert.equal(s.sauce_in_hbar_trend_24h_pct, 11.11);
   assert.equal(s.sauce_in_hbar_trend_6h_pct, 6.67);
   assert.ok(s.realised_vol_24h_pct > 0);
+  assert.equal(s.sauce_in_hbar_trend_24h_median_pct, null); // one swap in the last 6 h: no median
+});
+test('median trend: one spike swap moves the last-price trend but not the 6 h median', () => {
+  const now = 1_000_000;
+  const pts = [{ t: now - 30 * 3600, p: 50 }, { t: now - 5 * 3600, p: 50 }, { t: now - 3 * 3600, p: 50.2 }, { t: now - 2 * 3600, p: 49.9 }, { t: now - 60, p: 45 }];
+  const s = poolSignals(pts, now);
+  assert.equal(s.sauce_in_hbar_trend_24h_pct, 11.11);         // to the spike
+  assert.equal(s.sauce_in_hbar_trend_24h_median_pct, 0.1);    // 50 / median(50, 50.2, 49.9, 45) = 50 / 49.95
+  assert.equal(s.swaps_6h, 4);
 });
 test('fails closed: too few swaps is "no signal", never a zero trend', () => {
   const s = poolSignals([{ t: 999_000, p: 48 }], 1_000_000);

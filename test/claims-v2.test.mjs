@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PrivateKey } from '@hiero-ledger/sdk';
-import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
+import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
+import { repayMemo, classifyLedgerTx, repaymentsIn, mirrorTxId } from '../src/autonomy.mjs';
 import { scoreRisk, riskMessage, signRisk, riskPaymentMemo } from '../src/risk.mjs';
 
 const owner = PrivateKey.generateECDSA(), stranger = PrivateKey.generateECDSA();
@@ -38,7 +39,7 @@ const TEVM = '0x0000000000000000000000000000000000b2ca89';
 const auto = { seq: 10, body: { type: 'autonomous', ok: true, id: 'p-1', amount: 2.5, out: 120.5, swap_tx: '0.0.11689387@1796400000.000000001', reimburse_tx: '0.0.11689387@1796400010.000000002' } };
 const goodSwap = () => ({ tx: { name: 'CONTRACTCALL', result: 'SUCCESS', scheduled: false, entity_id: ids.router, transaction_id: '0.0.11689387-1796400000-000000001', consensus_timestamp: '1796400003.1' },
   result: { recipient: TEVM, amountInRaw: '250000000', outRaw: '120500000' } });
-const goodReimb = () => ({ name: 'CRYPTOTRANSFER', result: 'SUCCESS', charged_tx_fee: 10000, transaction_id: '0.0.11689387-1796400010-000000002', consensus_timestamp: '1796400012.5',
+const goodReimb = () => ({ name: 'CRYPTOTRANSFER', result: 'SUCCESS', charged_tx_fee: 10000, memo_base64: Buffer.from(repayMemo('p-1', auto.body.swap_tx)).toString('base64'), transaction_id: '0.0.11689387-1796400010-000000002', consensus_timestamp: '1796400012.5',
   transfers: [{ account: ids.treasury, amount: -250000000, is_approval: true }, { account: ids.agent, amount: 249990000, is_approval: false }, { account: '0.0.3', amount: 10000 }] });
 // the mirror node lists net amounts: the agent's credit is the amount minus the fee it paid (charged_tx_fee)
 const gross = (r) => r;
@@ -61,7 +62,31 @@ test('planted: swap paid to the agent, a scheduled (co-signed) call, an over-tie
   assert.equal(failed(A({ reimb: r3 })).length, 1);
   const r4 = goodReimb(); r4.charged_tx_fee = 0; // the agent's leg does not add up to the amount
   assert.equal(failed(A({ reimb: r4 })).length, 1);
-  assert.equal(failed(A({ swap: null, reimb: null })).length, 5); // nothing found on the ledger: every check fails
+  assert.equal(failed(A({ swap: null, reimb: null })).length, 6); // nothing found on the ledger: every check fails
+  const r5 = goodReimb(); r5.memo_base64 = Buffer.from(repayMemo('p-2', auto.body.swap_tx)).toString('base64'); // a repayment of another move
+  assert.deepEqual(failed(A({ reimb: r5 })), ["the repayment's memo names this move and its swap"]);
+});
+
+test('planted: the same move repaid twice and posted twice fails uniqueness; distinct moves pass', () => {
+  const one = auto.body, other = { ...auto.body, id: 'p-2', swap_tx: '0.0.11689387@1796400100.000000001', reimburse_tx: '0.0.11689387@1796400110.000000002' };
+  assert.equal(checkAutonomousUnique([one, other]).ok, true);
+  assert.equal(checkAutonomousUnique([one, { ...one, reimburse_tx: '0.0.11689387@1796400020.000000003' }]).ok, false); // same id and swap, 2nd repayment
+  assert.equal(checkAutonomousUnique([one, { ...other, reimburse_tx: one.reimburse_tx }]).ok, false);
+});
+
+test('ledger reading for crash recovery: done / absent only after the valid window / unknown otherwise; repayments found by memo', () => {
+  const id = '0.0.11689387@1796400000.000000001', start = 1796400000e3;
+  assert.equal(mirrorTxId(id), '0.0.11689387-1796400000-000000001');
+  const dupe = { transactions: [{ nonce: 0, result: 'DUPLICATE_TRANSACTION' }, { nonce: 0, result: 'SUCCESS' }, { nonce: 1, result: 'SUCCESS' }] };
+  assert.deepEqual([classifyLedgerTx({ sdkId: id, httpStatus: 200, body: dupe, nowMs: start }).state, classifyLedgerTx({ sdkId: id, httpStatus: 200, body: dupe, nowMs: start }).result], ['done', 'SUCCESS']);
+  assert.equal(classifyLedgerTx({ sdkId: id, httpStatus: 404, body: null, nowMs: start + 60e3 }).state, 'unknown'); // may still land
+  assert.equal(classifyLedgerTx({ sdkId: id, httpStatus: 404, body: null, nowMs: start + 300e3 }).state, 'absent');
+  assert.equal(classifyLedgerTx({ sdkId: id, httpStatus: 0, body: null, nowMs: start + 900e3 }).state, 'unknown'); // no answer is never "absent"
+  assert.equal(classifyLedgerTx({ sdkId: id, httpStatus: 500, body: null, nowMs: start + 900e3 }).state, 'unknown');
+  const t = goodReimb();
+  assert.equal(repaymentsIn([t], { id: 'p-1', treasury: ids.treasury }).length, 1);
+  assert.equal(repaymentsIn([t], { id: 'p-9', treasury: ids.treasury }).length, 0);
+  assert.equal(repaymentsIn([{ ...t, result: 'INSUFFICIENT_ACCOUNT_BALANCE' }], { id: 'p-1', treasury: ids.treasury }).length, 0);
 });
 
 test('allowance use: approved debits match granted - remaining; a debit not on the trail, or above the tier, fails', () => {

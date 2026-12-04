@@ -54,6 +54,10 @@ export function poolSignals(pts, nowSec, { minSwaps72h = 3 } = {}) {
   const last = s.at(-1).p;
   // SAUCE value in HBAR = 1 / (SAUCE per HBAR): a rise means SAUCE gained against HBAR
   const trend = (h) => { const then = priceAt(s, nowSec - h * 3600); return then ? (then / last - 1) * 100 : null; };
+  // the same 24 h trend against the median price of the last 6 h (needs >= 3 swaps), so one swap cannot set it (R12 uses both)
+  const recent = s.filter((x) => x.t > nowSec - 6 * 3600).map((x) => x.p).sort((a, b) => a - b);
+  const med = recent.length >= 3 ? (recent.length % 2 ? recent[(recent.length - 1) / 2] : (recent[recent.length / 2 - 1] + recent[recent.length / 2]) / 2) : null;
+  const then24 = priceAt(s, nowSec - 24 * 3600);
   // hourly samples over the last 24 h (forward-filled from the last swap), log returns, stdev scaled to 24 h
   const rets = [];
   let prev = priceAt(s, nowSec - 24 * 3600);
@@ -68,6 +72,8 @@ export function poolSignals(pts, nowSec, { minSwaps72h = 3 } = {}) {
     available: true,
     sauce_in_hbar_trend_6h_pct: r2(trend(6)),
     sauce_in_hbar_trend_24h_pct: r2(trend(24)),
+    sauce_in_hbar_trend_24h_median_pct: med && then24 ? r2((then24 / med - 1) * 100) : null,
+    swaps_6h: recent.length,
     realised_vol_24h_pct: sd == null ? null : r2(sd * Math.sqrt(24) * 100),
     swaps_24h: s.filter((x) => x.t > nowSec - 24 * 3600).length,
     last_swap_min_ago: Math.round((nowSec - s.at(-1).t) / 60),

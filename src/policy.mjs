@@ -11,6 +11,18 @@ export const policyHash = (policy) => createHash('sha256').update(canon(policy))
 const FIELDS = ['action', 'from', 'to', 'amount', 'reasons', 'policy_rules_cited', 'expected_out', 'max_slippage', 'policy_hash'];
 // policy v2 (version: 2) adds three fields: what kind of decision it is, which signals drove it, and the option it copied
 export const FIELDS_V2 = [...FIELDS, 'decision', 'signals_used', 'option_id'];
+/**
+ * The trend a pre-emptive move (R12) may rely on: the 24 h trend to the last swap AND to the median of the last 6 h (>= 3 swaps) must
+ * agree, and the 6 h trend must not point the other way; the weaker of the two is used. One swap in a thin pool cannot set it.
+ */
+export function preemptTrend(sig) {
+  const p = sig?.pool;
+  if (!p?.available) return { tr: null, why: 'no pool trend signal this cycle' };
+  const a = p.sauce_in_hbar_trend_24h_pct, m = p.sauce_in_hbar_trend_24h_median_pct, t6 = p.sauce_in_hbar_trend_6h_pct;
+  if (!Number.isFinite(a) || !Number.isFinite(m)) return { tr: null, why: 'no 24 h trend against the median of at least 3 swaps in the last 6 h' };
+  if (Math.sign(a) !== Math.sign(m) || (Number.isFinite(t6) && t6 !== 0 && Math.sign(t6) !== Math.sign(a))) return { tr: null, why: `trend signals disagree (24 h ${a}%, 24 h to the 6 h median ${m}%, 6 h ${t6}%)` };
+  return { tr: Math.abs(a) < Math.abs(m) ? a : m };
+}
 export const DECISIONS = ['rebalance_full', 'rebalance_partial', 'preemptive', 'hold', 'hold_out_of_band'];
 // signal name -> how to tell it was available to the model (a decision may not cite a signal it did not have)
 export const SIGNALS = {
@@ -142,13 +154,13 @@ function checkV2(proposal, ctx, v) {
       else if ((shareNow < lo && after > hi) || (shareNow > hi && after < lo)) bad('R9', `move lands at ${pct(after)}, past the band on the other side`);
     } else {
       // R12 pre-emptive move inside the band
-      const P = policy.preempt; const tr = ctx.signals?.pool?.available ? ctx.signals.pool.sauce_in_hbar_trend_24h_pct : null;
+      const P = policy.preempt; const pt = preemptTrend(ctx.signals); const tr = pt.tr;
       if (proposal.decision !== 'preemptive') bad('R9', `SAUCE share ${pct(shareNow)} is inside the band: only a pre-emptive move (R12)`);
       if (!P) bad('R12', 'no pre-emptive moves in this policy');
       else {
         if (hv > P.max_move_hbar) bad('R12', `pre-emptive move ${+hv.toFixed(4)} HBAR > ${P.max_move_hbar}`);
         if (after < P.inner_band[0] || after > P.inner_band[1]) bad('R12', `pre-emptive move lands at ${pct(after)}, outside ${P.inner_band[0] * 100}-${P.inner_band[1] * 100}%`);
-        if (!num(tr)) bad('R12', 'no pool trend signal this cycle');
+        if (!num(tr)) bad('R12', pt.why);
         else if (buy ? tr < P.min_trend_24h_pct : tr > -P.min_trend_24h_pct) bad('R12', `24 h trend ${tr}% does not support a pre-emptive ${buy ? 'buy' : 'sell'} (needs ${buy ? '>= +' : '<= -'}${P.min_trend_24h_pct}%)`);
       }
     }

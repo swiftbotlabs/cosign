@@ -18,7 +18,7 @@ const RATE = 48.35;
 const T = { hbar: 29.86, sauce: 128.41 };
 const fee_inputs = { gas_price_tinybar: 177, hbar_usd: 0.048, buy_gas_limit: 250_000 };
 const allowance = { granted_hbar: 5, remaining_hbar: 5 };
-const sig = (t24, vol = 3, extra = {}) => ({ pool: { available: true, sauce_in_hbar_trend_6h_pct: t24 / 4, sauce_in_hbar_trend_24h_pct: t24, realised_vol_24h_pct: vol, swaps_24h: 39 }, hbar_usd: { available: true, hbar_usd: 0.048, hbar_usd_24h_pct: -1 }, headlines: { available: false, why: 'off' }, ...extra });
+const sig = (t24, vol = 3, extra = {}) => ({ pool: { available: true, sauce_in_hbar_trend_6h_pct: t24 / 4, sauce_in_hbar_trend_24h_pct: t24, sauce_in_hbar_trend_24h_median_pct: t24 * 1.02, swaps_6h: 9, realised_vol_24h_pct: vol, swaps_24h: 39 }, hbar_usd: { available: true, hbar_usd: 0.048, hbar_usd_24h_pct: -1 }, headlines: { available: false, why: 'off' }, ...extra });
 const quoteFn = async (from, to, amount) => ({ out: +(from === 'HBAR' ? amount * RATE * 0.9995 : (amount / RATE) * 0.9935).toFixed(from === 'HBAR' ? 6 : 8) });
 const base = { policy, policy_hash: H, treasury: T, sauce_per_hbar: RATE, history: [], now, quoteFn, allowance, fee_inputs, risk: null };
 const plan = (o = {}) => planOptionsV2({ ...base, signals: sig(1), ...o });
@@ -146,6 +146,14 @@ test('R12 pre-emptive: offered only on a strong trend, in its direction; a weak 
   assert.equal((await planOptionsV2({ ...base, treasury: inside, signals: sig(1, 3) })).options.length, 0); // nothing offered
   // a plain rebalance decision inside the band is refused (R9)
   assert.deepEqual(rules(checkProposal({ ...prop, decision: 'rebalance_partial' }, ctx(sig(5, 3)))), ['R9']);
+  // planted: one swap moved the last price +5% but the median of the last 6 h did not (a thin-pool spike), or too few swaps for a median
+  const spike = (m) => { const x = sig(5, 3); x.pool.sauce_in_hbar_trend_24h_median_pct = m; return x; };
+  assert.deepEqual(rules(checkProposal(prop, ctx(spike(-0.4)))), ['R12']);
+  assert.deepEqual(rules(checkProposal(prop, ctx(spike(null)))), ['R12']);
+  assert.deepEqual(rules(checkProposal(prop, ctx(spike(1.2)))), ['R12']);         // the weaker of the two trends (1.2%) is too weak
+  assert.equal((await planOptionsV2({ ...base, treasury: inside, signals: spike(-0.4) })).options.length, 0);
+  const t6 = sig(5, 3); t6.pool.sauce_in_hbar_trend_6h_pct = -2;                 // the last 6 h point the other way
+  assert.deepEqual(rules(checkProposal(prop, ctx(t6))), ['R12']);
 });
 
 test('v1 is unchanged: the v2 fields are unknown to policy v1 (schema refusal), and v1 holds still pass', () => {

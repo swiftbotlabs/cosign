@@ -2,7 +2,7 @@
 // answer for comparison, and the override record that goes on the trail when the model's choice differs from it.
 // The model chooses among these options (or holds) and says which signals drove the choice; the guard (src/policy.mjs checkV2)
 // re-checks everything against a fresh quote. Nothing here sends.
-import { checkProposal } from './policy.mjs';
+import { checkProposal, preemptTrend } from './policy.mjs';
 import { routeFor, moveFeeHbar } from './fees.mjs';
 import { sauceShare } from './options.mjs';
 import { signalsCompact } from './signals.mjs';
@@ -37,9 +37,9 @@ export async function planOptionsV2(ctx) {
       const fee = moveFeeHbar({ route, direction: buy ? 'buy' : 'sell', fees: policy.fees, inputs: ctx.fee_inputs }).fee_hbar;
       if (fee) cand.push([`${out.direction}-floor-${route === 'autonomous' ? 'a' : 'c'}`, 'rebalance_partial', buy, Math.min(Math.abs(toTarget), (fee / L.max_fee_share) * 1.02)]);
     }
-  } else if (policy.preempt && ctx.signals?.pool?.available && Number.isFinite(ctx.signals.pool.sauce_in_hbar_trend_24h_pct)) {
+  } else if (policy.preempt && Number.isFinite(preemptTrend(ctx.signals).tr)) {
     // inside the band: a pre-emptive move only when the 24 h trend is strong enough (R12), in its direction, up to the inner band
-    const tr = ctx.signals.pool.sauce_in_hbar_trend_24h_pct, P = policy.preempt;
+    const tr = preemptTrend(ctx.signals).tr, P = policy.preempt;
     if (Math.abs(tr) >= P.min_trend_24h_pct) {
       const buy = tr > 0; out.direction = buy ? 'buy' : 'sell';
       const edge = buy ? P.inner_band[1] : P.inner_band[0];

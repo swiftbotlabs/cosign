@@ -1,13 +1,14 @@
 # Cosign
 
-**A DeFi treasury agent on Hedera that can propose a move but can never make one alone.**
+**A DeFi treasury agent on Hedera that judges the market but cannot spend past what the owner allowed: anything above a small allowance the network caps needs the owner's co-signature.**
 
 The treasury account's key is a 2-of-2 threshold key: the agent holds one key, the owner holds the other. Every hour the agent reads
 live SaucerSwap data, decides whether to rebalance or hold and says why, checks its own proposal against a written policy in plain
 code, rehearses the exact swap read-only, and wraps it in a scheduled transaction that it signs. The swap runs only when the owner
 co-signs on a phone page that shows the reasons, the live quote and every policy rule. Every decision, including each hold and each
 refusal, goes to an HCS topic, and after a swap the agent checks what the ledger says happened against what it said would happen,
-pausing itself if they differ.
+pausing itself if they differ. Under [policy v2](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent), small buys inside an
+HBAR allowance the owner co-signed on the ledger run on the agent key alone; everything else still waits for the owner.
 
 Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from Scratch track: the first commit is
 `42d715720ae24ae0c1a31ce241232628e90472fa` (2026-12-03 17:13:13 UTC; the hackathon started 17:00 UTC).
@@ -51,7 +52,7 @@ and the agent posts it on the trail (verify-claims checks that signature against
 - **Judgment** (`src/judgment.mjs`, `src/brain.mjs`). Code sizes the options (100/75/50/25% of the way to target, the largest move
   the autonomy tier can run, and the smallest move whose fees pass R10), each with a live quote, its route, fee share and price
   impact. The model may rebalance fully or partly, hold while out of band (a falling SAUCE trend: don't catch the knife), or make a
-  small pre-emptive move inside the band when the 24 h trend is at least 3% (R12). It must name the signals that drove the decision
+  small pre-emptive move inside the band when the 24 h trend is at least 3%, measured both to the last swap and to the median of the last 6 h (R12). It must name the signals that drove the decision
   (R13; citing a signal that was not available is refused). Code also computes what the plain band rule would have done. When the
   two differ, an `override` message goes on the trail with both answers, the signals, and the model's first reasons.
 - **Fees are a rule** (R10, `src/fees.mjs`). A co-signed move costs about 2.5 HBAR in network fees (ScheduleCreate of a contract call
@@ -63,7 +64,10 @@ and the agent posts it on the trail (verify-claims checks that signature against
   (`CryptoApproveAllowance`, at most 5 HBAR, signed by both keys: `node src/agent.mjs grant-tier 5`). An HBAR -> SAUCE move of at
   most 2.5 HBAR then runs on the agent key alone: the agent calls the SaucerSwap V2 router from its own account with the treasury as
   the recipient, so the SAUCE lands in the treasury, and only after that swap succeeded does it pay itself back with an approved
-  transfer from the treasury (`addApprovedHbarTransfer`). The network refuses any repayment past the allowance. The route is
+  transfer from the treasury (`addApprovedHbarTransfer`). That order, and the repayment equal to the swap's input, are enforced by
+  this code and checked afterwards by `verify-claims` (memo, amount, one repayment per swap); what the network enforces is the total:
+  the agent key alone can never move more than the allowance left, whatever the code does. Each transaction id is saved before it
+  is sent, and a rerun settles from the ledger, so a crash cannot cause a second swap or a second repayment. The route is
   decided in code, never by the model; sells, larger moves and moves past the allowance go through the co-signed schedule as before.
   The tier is buy-only: a sell would need a token allowance to the agent, its own router allowance and an unwrap step, and it is
   not built.
@@ -71,7 +75,7 @@ and the agent posts it on the trail (verify-claims checks that signature against
   topic (submit key = its key). Each hour it reads the market itself, scores the regime (calm, trending up or down, volatile,
   stressed, with a 0-100 score from a published formula), signs the signal with its key and posts it. Cosign reads the newest signal,
   checks the topic's submit key, the payer and the signature, uses it only if it is under 90 minutes old, pays 0.01 HBAR for each
-  signal it uses (memo `cosign pays risk signal <topic>#<seq>`, once per signal), and cites it in the decision.
+  new signal it reads for a decision (memo `cosign pays risk signal <topic>#<seq>`, once per signal), and cites it in the decision.
 - **x402** is not built. The same exchange would fit it: the risk agent would serve its signal over HTTP and answer `402 Payment
   Required`, and Cosign would pay with a signed HBAR transfer that a facilitator verifies and submits. Here the payment is the
   plain on-ledger transfer with a memo, which a reader can check on the mirror node without trusting a facilitator.
@@ -378,7 +382,7 @@ Extra points:
 | Extra point | Here |
 |---|---|
 | "Reacts to live data such as oracle prices, news or onchain events" | Each cycle: a live QuoterV2 quote for every candidate amount, pool state, treasury balances and HBAR/USD from the mirror node; the guard re-quotes before scheduling. The 4 Dec buy reacted to an on-chain deposit (trail #16 -> #17). Policy v2 adds the pool's own swap history (trend, volatility), the HBAR/USD move, headlines and the risk agent's signal, and the model must name which of them drove each decision. |
-| "Guardrails like spending limits or human approval for large moves" | R2-R7 and R9 in code (`src/policy.mjs`, planted bad proposals in `test/`), plus R8: the owner co-signs **every** move, enforced by the 2-of-2 key on the ledger; loop caps in `src/loop.mjs`. Policy v2: small buys run alone inside a ledger allowance the owner co-signed (capped by the network), everything larger still needs the co-sign; R10 refuses fee-dominated moves |
+| "Guardrails like spending limits or human approval for large moves" | R2-R7 and R9 in code (`src/policy.mjs`, planted bad proposals in `test/`), plus R8: under policy v1 the owner co-signs **every** move, enforced by the 2-of-2 key on the ledger; loop caps in `src/loop.mjs`. Policy v2: small buys run alone inside a ledger allowance the owner co-signed (capped by the network), everything larger still needs the co-sign; R10 refuses fee-dominated moves |
 | "Useful decision audit trail on HCS" | [Topic 0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): policy hash, every proposal, hold and refusal with the model's reasons and the guard's verdict, schedule, approval, reconciliation, pause and resume; `node scripts/trail.mjs` reads it back |
 | "On-chain agent identity using ERC-8004 or HCS-14" | HCS-14 UAID in an HCS-11 profile on the agent account ([above](#agent-identity-on-chain-hcs-14)) |
 | "Multiple agents coordinating or competing" | Policy v2: a separate risk agent (own account, key and HCS topic) publishes signed regime signals; Cosign verifies, pays per signal used and cites it ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --risk 1` |
@@ -393,9 +397,10 @@ once signed."
   does not invent prices: on 3 Dec it did, and was wrong by 0.6%, and the guard refused it (trail #10, #11). The options and the
   refusals are in each proposal record and on the trail.
 - **Can a prompt-injected model drain the treasury?** No. The model holds no key and only fills a JSON schema the guard checks field
-  by field. Even a proposal that passed the guard can only be scheduled; the network runs it only with the owner's key, because the
-  key is on the treasury account (claim 1 of `verify-claims`). `scheduleBuy` also stops if a schedule ever executes on the agent's key
-  alone.
+  by field. Under policy v1 a proposal that passed the guard can only be scheduled; the network runs it only with the owner's key,
+  because the key is on the treasury account (claim 1 of `verify-claims`). `scheduleBuy` also stops if a schedule ever executes on
+  the agent's key alone. Under policy v2 the most the agent key can move alone is the allowance left (at most 5 HBAR), a limit the
+  network applies even if the agent's code or host were compromised; the route to it is chosen in code, not by the model.
 - **Only four trades?** The policy allows at most 2 HBAR per move, 5 HBAR a day and one move per 30 minutes, and acts only outside a
   15-25% band, so most hours the right decision is to hold. Since the hourly loop started, every hold is on the trail.
 - **Are the numbers real?** `verify-claims` recomputes each swap's output from the router's return value on the mirror node and
@@ -404,6 +409,11 @@ once signed."
 
 ## Limits, plainly
 
+- Pre-emptive moves (R12) read the trend from a thin testnet pool. One swap cannot set it (it must agree with the trend to the
+  median of at least 3 swaps in the last 6 h, and with the 6 h trend), but several swaps by one trader could; the damage is bounded by
+  the 2.5 HBAR tier and the allowance.
+- In this demo the owner key and the risk agent's key sit on the same machine as the agent's key. Owner signatures and the risk agent's
+  signatures prove which key signed, not that a separate person or host agreed; in production each key lives with its own party.
 - Testnet only, one pair (HBAR/SAUCE), one venue (SaucerSwap V2), and a tiny treasury. Fees are large next to these moves: a
   scheduled swap costs the operator about 2 HBAR to create, and a sell through this router uses about 0.9M gas (about 1.5 HBAR, paid
   by the treasury). R9 measures the allocation before fees, so a small sell can land above 20% once gas is paid.
