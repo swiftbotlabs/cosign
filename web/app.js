@@ -88,7 +88,12 @@
     withdrawn: { label: 'Withdrawn', tone: 'neutral' },
     approved: { label: 'Co-signed', tone: 'ok' },
     paused: { label: 'Paused', tone: 'bad' },
+    executed_autonomous: { label: 'Executed by the agent alone (tier)', tone: 'ok' },
+    autonomous_pending: { label: 'Running on the agent key', tone: 'wait' },
+    autonomous_failed: { label: 'Autonomous move failed', tone: 'bad' },
   };
+  const isExec = (r) => (r.status === 'executed' && r.schedule && num(r.schedule.actual_out)) || (r.status === 'executed_autonomous' && r.autonomous && num(r.autonomous.actual_out));
+  const actualOut = (r) => (r.status === 'executed_autonomous' ? r.autonomous.actual_out : r.schedule.actual_out);
 
   // ---------- derived numbers ----------
   function derive(r) {
@@ -98,8 +103,8 @@
     const t = r.treasury || {};
     const L = (r.policy && r.policy.limits) || {};
     const rate = num(m.sauce_per_hbar) && m.sauce_per_hbar > 0 ? m.sauce_per_hbar : null;
-    const exec = r.status === 'executed' && r.schedule && num(r.schedule.actual_out);
-    const received = exec ? r.schedule.actual_out : q.out;
+    const exec = isExec(r);
+    const received = exec ? actualOut(r) : q.out;
     const d = { p, q, rate, L, exec };
     d.quoteDiff = num(p.expected_out) && num(q.out) && q.out > 0 ? (p.expected_out - q.out) / q.out : null;
     d.minOut = num(q.out) && num(p.max_slippage) ? q.out * (1 - p.max_slippage) : null;
@@ -123,9 +128,9 @@
     if (p.action === 'hold') return 'Hold: no move proposed';
     if (p.action !== 'swap') return 'Unrecognised proposal';
     const q = r.live_quote || {};
-    const out = r.status === 'executed' && r.schedule && num(r.schedule.actual_out) ? r.schedule.actual_out : q.out;
-    const verb = r.status === 'executed' ? 'Swapped' : 'Swap';
-    const about = r.status === 'executed' ? '' : 'about ';
+    const out = isExec(r) ? actualOut(r) : q.out;
+    const verb = isExec(r) ? 'Swapped' : 'Swap';
+    const about = isExec(r) ? '' : 'about ';
     return `${verb} ${short(p.amount)} ${TOKEN(p.from)} for ${about}${short(out)} ${TOKEN(p.to)}`;
   }
 
@@ -147,7 +152,7 @@
     clear(v);
     const viol = r.guard && Array.isArray(r.guard.violations) ? r.guard.violations : [];
     const nRules = r.policy && Array.isArray(r.policy.rules) ? r.policy.rules.length : 0;
-    const rc = r.status === 'executed' && r.schedule && r.schedule.reconciliation;
+    const rc = isExec(r) && (r.status === 'executed_autonomous' ? r.autonomous.reconciliation : r.schedule.reconciliation);
     if (rc && typeof rc === 'object' && num(rc.actual) && num(rc.expected)) {
       v.className = 'verdict ' + (rc.ok === false ? 'verdict-bad' : 'verdict-ok');
       v.appendChild(icon(rc.ok === false ? 'cross' : 'check'));
@@ -167,6 +172,38 @@
       v.appendChild(t);
     } else { v.className = 'verdict'; }
     v.hidden = !v.firstChild;
+  }
+
+  // policy v2 records: what the plain band rule would do, what the model chose, the signals it named, the route and the fee share
+  const SIG_LABEL = { band: 'band', trend: 'pool trend', volatility: 'volatility', hbar_usd: 'HBAR/USD', impact: 'price impact', fees: 'fees', headlines: 'headlines', risk_agent: 'risk agent', allowance: 'allowance' };
+  const DEC_LABEL = { rebalance_full: 'full rebalance', rebalance_partial: 'partial rebalance', preemptive: 'pre-emptive move', hold: 'hold', hold_out_of_band: 'hold, out of band' };
+  function renderJudge(r) {
+    const sec = $('judge');
+    const v2 = r.v2 && typeof r.v2 === 'object' ? r.v2 : null;
+    sec.hidden = !v2;
+    if (!v2) return;
+    const p = r.proposal || {};
+    const mine = p.action === 'swap' ? `Buy/sell ${short(p.amount)} ${TOKEN(p.from)} → ${TOKEN(p.to)}`.replace('Buy/sell', p.from === 'HBAR' ? 'Buy SAUCE with' : 'Sell') : 'Hold';
+    const band = clean(String(v2.band_rule || '?'), 40);
+    const vs = $('judge-vs'); clear(vs);
+    const card = (k, v, cls) => { const c = el('div', 'judge-card ' + (cls || '')); c.appendChild(el('span', 'judge-k', k)); c.appendChild(el('span', 'judge-v', v)); vs.appendChild(c); };
+    card('Plain band rule', band === 'hold' ? 'Hold' : band.replace('->', ' → '));
+    card('Agent chose' + (DEC_LABEL[p.decision] ? ` · ${DEC_LABEL[p.decision]}` : ''), mine, 'judge-model' + (v2.override ? ' judge-differs' : ''));
+    $('judge-tally').textContent = v2.override ? 'Override: the agent differed from the band rule' : 'Same answer as the band rule';
+    const dr = $('judge-drivers'); clear(dr);
+    for (const s of (Array.isArray(p.signals_used) ? p.signals_used : []).slice(0, 8)) dr.appendChild(el('span', 'drv', SIG_LABEL[s] || clean(String(s), 16)));
+    const dl = $('judge-kv'); clear(dl);
+    const g = v2.sig || {};
+    const sp = (x) => (num(x) ? `${x > 0 ? '+' : ''}${x.toFixed(2)}%` : 'no signal');
+    kvRow(dl, 'SAUCE vs HBAR, 24 h', sp(g.t24), { note: num(g.t6) ? `6 h ${sp(g.t6)} · from the pool's own swaps` : "from the pool's own swaps" });
+    kvRow(dl, 'Volatility, 24 h', num(g.vol) ? `${g.vol.toFixed(2)}%` : 'no signal');
+    kvRow(dl, 'HBAR/USD, 24 h', sp(g.hbar24), { note: "network exchange-rate file" });
+    if (g.news) kvRow(dl, 'Headlines', clean(String(g.news), 12).replace('-/', ' negative / ').replace('+', ' positive'), { text: true });
+    if (r.risk && r.risk.ok) kvRow(dl, 'Risk agent', `${clean(String(r.risk.regime), 16)} · ${num(r.risk.score) ? r.risk.score : '?'}/100`, { note: `signed signal #${num(r.risk.seq) ? r.risk.seq : '?'}${r.risk_payment ? ', paid 0.01 HBAR' : ''}`, noteCls: 'ok' });
+    else kvRow(dl, 'Risk agent', 'no signal', { text: true });
+    const route = r.guard && r.guard.route;
+    if (route) kvRow(dl, 'Path', route === 'autonomous' ? 'Agent key alone, within the allowance' : "Owner's co-sign", { text: true, note: r.guard.route_why ? clean(String(r.guard.route_why), 120) : '' });
+    if (r.guard && num(r.guard.fee_share)) kvRow(dl, 'Network fees', `${fmt(r.guard.fee_hbar, { digits: 4 })} HBAR`, { note: `${(r.guard.fee_share * 100).toFixed(1)}% of the move · limit ${pct(r.policy && r.policy.limits && r.policy.limits.max_fee_share, 0)}`, noteCls: r.guard.fee_share <= ((r.policy && r.policy.limits && r.policy.limits.max_fee_share) || 0) ? 'ok' : 'bad' });
   }
 
   function renderWhy(r) {
@@ -294,7 +331,7 @@
     }
     const sim = r.simulation;
     if (sim && typeof sim === 'object') {
-      kvRow(dl, 'Simulated from the treasury', sim.ok && num(sim.out) ? `${fmt(sim.out, { digits: 6 })} ${to}` : 'failed', {
+      kvRow(dl, r.guard && r.guard.route === 'autonomous' ? 'Simulated from the agent' : 'Simulated from the treasury', sim.ok && num(sim.out) ? `${fmt(sim.out, { digits: 6 })} ${to}` : 'failed', {
         note: sim.ok ? 'read-only dress rehearsal of this exact swap' : clean(String(sim.error || ''), 120), noteCls: sim.ok ? 'ok' : 'bad',
       });
     }
@@ -376,12 +413,13 @@
   function renderRecon(r, d) {
     const sec = $('recon');
     const s = r.schedule;
-    const show = r.status === 'executed' && s && typeof s === 'object';
+    const auto = r.status === 'executed_autonomous' && r.autonomous && typeof r.autonomous === 'object' ? r.autonomous : null;
+    const show = (r.status === 'executed' && s && typeof s === 'object') || !!auto;
     sec.hidden = !show;
     if (!show) return;
     const dl = $('recon-kv');
     clear(dl);
-    const rc = s.reconciliation || {};
+    const rc = (auto ? auto.reconciliation : s.reconciliation) || {};
     const to = TOKEN(d.p.to);
     kvRow(dl, 'Expected', `${fmt(rc.expected, { digits: 6 })} ${to}`);
     kvRow(dl, 'Actual', `${fmt(rc.actual, { digits: 6 })} ${to}`, { cls: 'kv-strong' });
@@ -389,10 +427,17 @@
       note: rc.ok === true ? 'within tolerance' : rc.ok === false ? 'outside tolerance: agent paused' : '',
       noteCls: rc.ok === false ? 'bad' : 'ok',
     });
-    if (s.executed_at) kvRow(dl, 'Executed', `${dateUTC(s.executed_at)}, ${timeUTC(s.executed_at)}`);
+    const ex = auto ? auto.executed_at : s.executed_at;
+    if (ex) kvRow(dl, 'Executed', `${dateUTC(ex)}, ${timeUTC(ex)}`);
     const links = $('recon-links');
     clear(links);
     const net = networkOf(r);
+    if (auto) {
+      if (num(auto.allowance_left_hbar)) kvRow(dl, 'Allowance left', `${fmt(auto.allowance_left_hbar, { digits: 4 })} HBAR`, { note: 'on the ledger; the network refuses more' });
+      if (typeof auto.swap_tx === 'string' && TX_ID.test(auto.swap_tx)) links.appendChild(extLink(`https://hashscan.io/${net}/transaction/${auto.swap_tx}`, 'Agent swap on HashScan'));
+      if (typeof auto.reimburse_tx === 'string' && TX_ID.test(auto.reimburse_tx)) links.appendChild(extLink(`https://hashscan.io/${net}/transaction/${auto.reimburse_tx}`, 'Approved repayment on HashScan'));
+      return;
+    }
     if (typeof s.id === 'string' && HEDERA_ID.test(s.id)) links.appendChild(extLink(`https://hashscan.io/${net}/schedule/${s.id}`, `Schedule ${s.id} on HashScan`));
     if (typeof s.tx === 'string' && TX_ID.test(s.tx)) links.appendChild(extLink(`https://hashscan.io/${net}/transaction/${s.tx}`, 'Transaction on HashScan'));
   }
@@ -402,7 +447,8 @@
     approval: 'Owner co-signed', reject: 'Owner rejected', rejection: 'Owner rejected', execution: 'Swap executed',
     reconciliation: 'Reconciled against the mirror node', pause: 'Agent paused', refusal: 'Guard refused',
     scheduled: 'Swap scheduled, agent signed', refused: 'Guard refused', hold: 'Hold recorded', expired: 'Not co-signed in time: withdrawn',
-    identity: 'Agent identity published',
+    identity: 'Agent identity published', override: 'Model overrode the band rule', autonomous: 'Agent swapped alone, repaid from the allowance',
+    allowance: 'Allowance granted (both keys)', 'risk-agent': 'Risk agent registered',
   };
 
   function renderTrail(r) {
@@ -469,6 +515,7 @@
     current = r;
     const d = derive(r);
     renderHead(r);
+    renderJudge(r);
     renderWhy(r);
     renderPolicy(r);
     renderNumbers(r, d);

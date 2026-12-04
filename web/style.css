@@ -304,3 +304,14 @@ dialog::backdrop { background: rgba(5, 7, 8, 0.72); }
 
 .withdrawn { display: grid; gap: 10px; }
 .withdrawn-line::before { background: var(--text-3); }
+
+/* policy v2: the band rule next to the model's choice */
+.judge-vs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 12px; }
+.judge-card { border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 10px; padding: 10px 12px; }
+.judge-card .judge-k { display: block; font-size: 12px; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
+.judge-card .judge-v { display: block; font-size: 17px; font-weight: 600; margin-top: 2px; }
+.judge-card.judge-model { border-color: var(--ok); }
+.judge-card.judge-model.judge-differs { border-color: var(--wait); background: var(--wait-wash); }
+.judge-drivers { margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+.judge-drivers .drv { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--raise); color: var(--text-2); }
+.judge-drivers .drv:first-child { background: var(--wait-wash); color: var(--wait); font-weight: 600; }

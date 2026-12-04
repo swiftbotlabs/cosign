@@ -46,6 +46,16 @@
         <p class="verdict" id="verdict" hidden></p>
       </section>
 
+      <section aria-labelledby="h-judge" id="judge" hidden>
+        <div class="h-row">
+          <h2 id="h-judge">Judgment</h2>
+          <span class="tally" id="judge-tally"></span>
+        </div>
+        <div class="judge-vs" id="judge-vs"></div>
+        <p class="judge-drivers" id="judge-drivers"></p>
+        <dl class="kv" id="judge-kv"></dl>
+      </section>
+
       <section aria-labelledby="h-why">
         <h2 id="h-why">Why</h2>
         <ol class="reasons" id="reasons"></ol>
@@ -111,7 +121,7 @@
   </main>
 
   <footer class="foot">
-    <p><svg aria-hidden="true"><use href="#i-lock"/></svg>The agent's key alone cannot move this treasury. Hedera requires both keys.</p>
+    <p><svg aria-hidden="true"><use href="#i-lock"/></svg>The treasury key is 2 of 2: Hedera requires both keys. The agent alone can spend only an allowance the owner co-signed, capped by the network.</p>
     <div class="ident" id="ident" hidden>
       <span class="ident-label">Agent identity (HCS-14)</span>
       <code class="mono ident-uaid" id="ident-uaid"></code>
