@@ -14,7 +14,7 @@ import path from 'node:path';
 import { MIRROR, getJson } from '../src/market.mjs';
 import { LIVE, makeClient } from '../src/hedera.mjs';
 import { LOOP_LIMITS, emptyLoopState, gate, pendingState, recordCycle, logLine } from '../src/loop.mjs';
-import { readState, keys, operator, doPropose, expireStale, listAwaiting, save } from '../src/agent.mjs';
+import { readState, keys, operator, doPropose, expireStale, listAwaiting, listInterrupted, save } from '../src/agent.mjs';
 
 const BASE = path.resolve(process.env.COSIGN_LOOP_DIR || '/data/ethglobal-agentic/cosign-loop');
 const DIR = LIVE ? BASE : path.join(BASE, 'dry');
@@ -63,6 +63,9 @@ try {
     else waiting.push(rec.id); // waiting or unknown: fail closed, no new proposal
   }
 
+  // an autonomous move cut off between its swap and its reimbursement: stop until it is finished from the ledger
+  const cut = listInterrupted();
+  if (cut.length) throw Object.assign(new Error(`autonomous move ${cut[0].id} was interrupted: run node src/agent.mjs finish-auto ${cut[0].id}`), { rc: 3 });
   const g = gate({ paused: s.paused, operatorHbar, loop, now, waiting, live: LIVE });
   if (!g.run) {
     loop = recordCycle(loop, { now, ok: true, posted, summary: `skip: ${g.why}` });
@@ -72,13 +75,15 @@ try {
     const rec = await doPropose(client, { by: 'loop', noSchedule: g.canSchedule ? null : g.noScheduleReason });
     posted += rec.trail.length;
     const last = rec.trail.find((m) => m.type !== 'scheduled') || rec.trail[0];
-    const decision = rec.status === 'hold' ? 'hold' : rec.status === 'refused_by_guard' ? 'refused' : rec.status === 'not_scheduled' ? 'proposal-not-scheduled' : rec.schedule ? 'scheduled' : rec.status;
+    const decision = rec.status === 'hold' ? 'hold' : rec.status === 'refused_by_guard' ? 'refused' : rec.status === 'not_scheduled' ? 'proposal-not-scheduled' : rec.schedule ? 'scheduled'
+      : rec.status === 'executed_autonomous' ? 'autonomous' : rec.status === 'autonomous_failed' ? 'autonomous-failed' : rec.status;
     const why = rec.status === 'hold' || rec.status === 'refused_by_guard'
       ? (rec.guard.ok ? (rec.proposal?.reasons?.[0] || 'hold') : rec.guard.violations.map((v) => `${v.rule}: ${v.msg}`).join('; '))
       : rec.not_scheduled || `${rec.proposal.amount} ${rec.proposal.from} -> ${rec.proposal.to}${rec.schedule ? `, schedule ${rec.schedule.id}, waits for the owner (${LOOP_LIMITS.owner_window_min} min)` : ''}`;
-    loop = recordCycle(loop, { now, ok: true, posted, scheduled: !!rec.schedule, summary: `${decision} ${rec.id}` });
+    loop = recordCycle(loop, { now, ok: rec.status !== 'autonomous_failed', posted, scheduled: !!rec.schedule, summary: `${decision} ${rec.id}` });
     writeLoop(loop);
-    append(logLine({ now, rc: 0, mode, decision, id: rec.id, share: rec.options?.share_now_pct, seq: last?.seq, loop, operatorHbar, why }));
+    const tag = rec.v2 ? `[v2 ${rec.guard?.route || '-'}${rec.v2.override ? ` OVERRIDE band=${rec.v2.band_rule}` : ''}] ` : '';
+    append(logLine({ now, rc: 0, mode, decision, id: rec.id, share: rec.options?.share_now_pct, seq: last?.seq, loop, operatorHbar, why: tag + why }));
   }
 } catch (e) {
   loop = recordCycle(loop, { now, ok: false, posted, summary: `error: ${e.message}` });

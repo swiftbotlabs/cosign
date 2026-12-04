@@ -4,6 +4,10 @@
 //                                                        and any owner rejection on the trail)
 //   node scripts/verify-claims.mjs --loop 6 --identity   also: at least 6 hourly-loop decisions on the trail, and the agent's HCS-14 identity
 //   --reject                                             also: at least one owner rejection on the trail (fails if there is none)
+//   --autonomy N / --override N / --risk N               policy v2: at least N autonomous moves (each checked on the ledger, and the
+//                                                        allowance cap held on every approved debit), N overrides of the band rule,
+//                                                        N paid risk-agent signals (signature and payment checked). v2 records found on
+//                                                        the trail are always checked; these flags also require a minimum count.
 //   --md                                                 print Markdown instead: every timestamp, id and trail number links to HashScan
 //   --md --readme                                        also replace the block between <!-- claims:start --> and <!-- claims:end -->
 //                                                        in README.md (refused unless every claim passes)
@@ -17,6 +21,7 @@ import { policyHash } from '../src/policy.mjs';
 import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
 import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
+import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
@@ -26,7 +31,13 @@ const MD = args.includes('--md'), README = args.includes('--readme');
 if (README && !MD) { console.error('--readme needs --md'); process.exit(2); }
 const policy = JSON.parse(fs.readFileSync(new URL('../policy.json', import.meta.url)));
 const PH = policyHash(policy);
+const policyV2 = JSON.parse(fs.readFileSync(new URL('../policy-v2.json', import.meta.url)));
+const KNOWN = { [PH]: 'policy.json', [policyHash(policyV2)]: 'policy-v2.json' };
+const POLICIES = { [PH]: policy, [policyHash(policyV2)]: policyV2 };
+const needN = (k) => { const v = opt(k); if (v == null) return null; const n = Number(v); if (!(Number.isInteger(n) && n >= 1 && n <= 1000)) { console.error(`usage: ${k} <1-1000>`); process.exit(2); } return n; };
+const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk');
 const results = [];
+const DECISION_TYPES = ['proposal', 'refused', 'hold'];
 const out = [];
 const print = (s) => { if (MD) out.push(s); else console.log(s); };
 const notes = []; // Markdown: informational lines go under the numbered list
@@ -74,8 +85,13 @@ const pol = msgs[0]?.body;
 claim(pol?.type === 'policy' && pol.policy_hash === PH && pol.treasury === COSIGN.treasury && pol.threshold === '2of2',
   'The policy in this repo (policy.json) is the one the agent published first on the trail',
   `sha256(canonical policy.json) = ${PH.slice(0, 16)}…; trail ${S(1)} = ${safe(String(pol?.policy_hash).slice(0, 16))}… (${safe(pol?.type)}, treasury ${safe(pol?.treasury)}, ${safe(pol?.threshold)})`);
-const cited = msgs.filter((m) => ['proposal', 'refused', 'hold'].includes(m.body?.type));
-claim(cited.length > 0 && cited.every((m) => m.body.policy_hash === PH), `Every decision on the trail cites that policy hash`, `${cited.length} decisions (proposals, refusals, holds), all citing ${PH.slice(0, 12)}…: ${cited.every((m) => m.body.policy_hash === PH)}`);
+// every decision cites the policy in force when it was made; any later policy is a file in this repo and signed by the owner key
+const chain = checkPolicyChain({ msgs, known: KNOWN, ownerKey });
+const later = chain.policies.slice(1);
+claim(chain.ok, later.length ? `Every decision on the trail cites the policy in force; each policy change is signed by the owner key` : `Every decision on the trail cites that policy hash`,
+  `${chain.decisions.length} decisions (proposals, refusals, holds)` + (later.length
+    ? `; policies: ${chain.policies.map((p) => `${S(p.seq)} ${safe(p.file || 'UNKNOWN')} ${safe(String(p.hash).slice(0, 12))}…${p.first ? '' : ` owner signature ${p.signed ? 'valid' : 'INVALID'}`}`).join(', ')}`
+    : `, all citing ${PH.slice(0, 12)}…`) + `: ${chain.badDecisions.length ? `MISMATCH at ${chain.badDecisions.map((d) => S(d.seq)).join(', ')}` : 'true'}`);
 
 // 3-5 each schedule the agent created: who signed, when it executed, what the swap paid, and the reconciliation
 const router = new Interface([
@@ -129,15 +145,16 @@ for (const s of msgs.filter((m) => m.body?.type === 'scheduled')) {
   claim(lastRec && Math.abs(lastRec.actual - out) < 1e-9 && Math.abs(dev - lastRec.deviation_pct) < 0.001 && out >= minOut,
     `Reconciliation for ${id}: the agent's posted result matches the ledger`,
     `expected ${prop?.expected_out} (trail ${S(msgs.find((m) => m.body?.type === 'proposal' && m.body.id === id)?.seq)}), ledger ${out}, recomputed deviation ${(Math.abs(dev) < 5e-4 ? 0 : dev).toFixed(3)}%, trail says ${safe(lastRec?.deviation_pct)}%${corrected}`);
-  executed.push({ id, at: Number(sch.executed_timestamp) * 1000, hbar: buy ? amtIn : out });
+  executed.push({ id, at: Number(sch.executed_timestamp) * 1000, hbar: buy ? amtIn : out, policy: POLICIES[prop?.policy_hash] || policy });
   } catch (e) { claim(false, `Swap for ${id}: read back from the mirror node`, `could not read or decode it: ${safe(String(e.message).slice(0, 160))}`); }
 }
 claim(executed.length >= 3, `At least 3 model-chosen swaps executed with both keys`, `${executed.length} executed: ${executed.map((e) => e.id).join(', ')}`);
 
 // 6 the policy limits held on what actually executed (amounts from the ledger, times from consensus)
+// limits of the policy each move was proposed under (v1 for the moves before a switch to v2); autonomous moves count toward R3/R5 too
 const Lm = policy.limits;
-const per = executed.every((e) => e.hbar <= Lm.max_per_move_hbar);
-const day = executed.every((e) => executed.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= Lm.max_per_day_hbar);
+const per = executed.every((e) => e.hbar <= e.policy.limits.max_per_move_hbar);
+const day = executed.every((e) => executed.filter((x) => x.at <= e.at && x.at > e.at - 24 * 3600e3).reduce((s, x) => s + x.hbar, 0) <= e.policy.limits.max_per_day_hbar);
 const gaps = executed.slice(1).map((e, i) => (e.at - executed[i].at) / 60e3);
 claim(executed.length > 0 && per && day && gaps.every((g) => g >= Lm.cooldown_minutes),
   `Executed moves stayed inside the policy: <= ${Lm.max_per_move_hbar} HBAR each (R2), <= ${Lm.max_per_day_hbar} HBAR per 24 h (R3), >= ${Lm.cooldown_minutes} min apart (R5)`,
@@ -171,6 +188,96 @@ for (const rj of rejects) {
 }
 if (args.includes('--reject')) claim(rejects.length >= 1, 'At least one owner rejection on the trail', `${rejects.length} reject message(s)${rejects.length ? `: ${rejects.map((r) => S(r.seq)).join(', ')}` : ''}`);
 else if (!rejects.length) note('INFO  no owner rejection on the trail yet (checked when one exists; --reject requires one)', 'No owner rejection on the trail yet (it is checked when one exists; `--reject` requires one).');
+
+// 7c policy v2: autonomous moves, the allowance cap, overrides, paid risk signals (checked whenever they are on the trail)
+const autos = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === true);
+const autoFails = msgs.filter((m) => m.body?.type === 'autonomous' && m.body.ok === false);
+const grants = msgs.filter((m) => m.body?.type === 'allowance' && m.body.token === 'HBAR');
+const treasuryEvm = longZero(COSIGN.treasury);
+const autoExec = [];
+for (const a of autos) {
+  try {
+    const sid = mirrorTxId(a.body.swap_tx), rid = mirrorTxId(a.body.reimburse_tx);
+    const swapTx = sid ? (await getJson(`${MIRROR}/api/v1/transactions/${sid}`)).transactions?.find((t) => t.name === 'CONTRACTCALL') : null;
+    let result = null;
+    if (swapTx) {
+      const cr = await getJson(`${MIRROR}/api/v1/contracts/results/${sid}`);
+      const [calls] = router.decodeFunctionData('multicall', cr.function_parameters);
+      const [p] = router.decodeFunctionData('exactInput', calls[0]);
+      const [res] = AbiCoder.defaultAbiCoder().decode(['bytes[]'], cr.call_result);
+      result = { recipient: p.recipient, amountInRaw: p.amountIn.toString(), outRaw: AbiCoder.defaultAbiCoder().decode(['uint256'], res[0])[0].toString() };
+    }
+    const reimb = rid ? (await getJson(`${MIRROR}/api/v1/transactions/${rid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') : null;
+    const pol = POLICIES[chain.hashAt(a.seq)] || policyV2;
+    const c = checkAutonomous({ msg: a, swap: swapTx ? { tx: swapTx, result } : null, reimb, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, router: IDS.router }, tierMaxHbar: pol.autonomy?.max_move_hbar ?? 0, treasuryEvm });
+    const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+    claim(c.ok, `Autonomous move for ${safe(a.body.id)}: ${safe(a.body.amount)} HBAR -> ${safe(a.body.out)} SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance`,
+      `swap ${swapTx ? L('CONTRACTCALL', `https://hashscan.io/testnet/transaction/${swapTx.consensus_timestamp}`) : 'not found'} ${swapTx ? T(swapTx.consensus_timestamp) : ''} sent by ${ACC(COSIGN.agent)}, recipient ${result ? (String(result.recipient).toLowerCase() === treasuryEvm ? 'treasury' : safe(result.recipient)) : '?'}; ` +
+      `repaid by ${reimb ? L('approved transfer', `https://hashscan.io/testnet/transaction/${reimb.consensus_timestamp}`) : 'no transfer found'} ${reimb ? T(reimb.consensus_timestamp) : ''}; trail ${S(a.seq)}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+    if (c.ok) autoExec.push({ id: a.body.id, at: Number(swapTx.consensus_timestamp) * 1000, hbar: a.body.amount, rid });
+  } catch (e) { claim(false, `Autonomous move for ${safe(a.body.id)}: read back from the mirror node`, `could not read or decode it: ${safe(String(e.message).slice(0, 160))}`); }
+}
+if (autoFails.length) note(`INFO  autonomous moves that failed and were posted as failed: ${autoFails.map((m) => `#${m.seq}`).join(', ')}`, `Autonomous moves posted as failed: ${autoFails.map((m) => S(m.seq)).join(', ')}.`);
+if (grants.length || autos.length || AUTO_MIN != null) {
+  const al = (await getJson(`${MIRROR}/api/v1/accounts/${COSIGN.treasury}/allowances/crypto?spender.id=${COSIGN.agent}`)).allowances?.find((x) => x.spender === COSIGN.agent) || null;
+  const debits = [];
+  for (let url = `${MIRROR}/api/v1/transactions?account.id=${COSIGN.treasury}&transactiontype=CRYPTOTRANSFER&limit=100&order=asc`, n = 0; url && n < 20; n++) {
+    const r = await getJson(url);
+    for (const t of r.transactions || []) for (const x of t.transfers || []) if (x.account === COSIGN.treasury && x.amount < 0) debits.push({ ...x, consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id });
+    url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
+  }
+  const reimbIds = new Set(autos.map((a) => mirrorTxId(a.body.reimburse_tx)).filter(Boolean));
+  const c = checkAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, tierMaxHbar: policyV2.autonomy.max_move_hbar, capHbar: policyV2.autonomy.max_allowance_hbar });
+  const lastGrant = grants.at(-1);
+  const grantMatches = !!(al && lastGrant && Math.round(lastGrant.body.amount * 1e8) === al.amount_granted);
+  const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+  claim(c.ok && grantMatches, `Autonomy tier: the treasury granted the agent ${al ? al.amount_granted / 1e8 : 0} HBAR on the ledger (cap ${policyV2.autonomy.max_allowance_hbar}); no autonomous move went above it`,
+    `allowance ${ACC(COSIGN.treasury)} -> ${ACC(COSIGN.agent)}: granted ${al ? al.amount_granted / 1e8 : 'none'} HBAR ${al?.timestamp?.from ? T(al.timestamp.from) : ''}, left ${al ? al.amount / 1e8 : '-'}; grant on the trail ${lastGrant ? S(lastGrant.seq) : 'missing'} (${grantMatches ? 'matches' : 'MISMATCH'}); ` +
+    `${c.approved} approved debit(s) of the treasury, ${c.used_hbar} HBAR since the grant, each <= tier ${policyV2.autonomy.max_move_hbar} HBAR${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+}
+if (AUTO_MIN != null) claim(autoExec.length >= AUTO_MIN, `At least ${AUTO_MIN} autonomous move(s) checked on the ledger`, `${autoExec.length}: ${autoExec.map((e) => e.id).join(', ') || 'none'}`);
+
+const ovr = msgs.filter((m) => m.body?.type === 'override');
+let ovrOk = 0;
+for (const o of ovr) {
+  const c = checkOverride({ msg: o, msgs });
+  if (c.ok) ovrOk++;
+  const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+  claim(c.ok, `Override ${S(o.seq)} (${safe(o.body.id)}): the model chose ${safe(o.body.model)} where the band rule said ${safe(o.body.band_rule)}`,
+    `decision ${c.decision ? S(c.decision.seq) : 'missing'} (${safe(o.body.decision)}), drivers ${safe((o.body.drivers || []).join(', '))}, signals ${safe(JSON.stringify(o.body.signals || {}))}, guard ${safe([].concat(o.body.guard).join(','))}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+}
+if (OVR_MIN != null) claim(ovrOk >= OVR_MIN, `At least ${OVR_MIN} decision(s) where the model overrode the band rule`, `${ovrOk} override(s)`);
+
+const paid = msgs.filter((m) => DECISION_TYPES.includes(m.body?.type) && m.body.paid);
+const regMsg = msgs.filter((m) => m.body?.type === 'risk-agent').at(-1);
+let riskOk = 0;
+if (paid.length || regMsg || RISK_MIN != null) {
+  const reg = regMsg?.body || null;
+  const riskMsgs = new Map();
+  if (reg?.topic && /^0\.0\.\d+$/.test(reg.topic)) {
+    const t = await getJson(`${MIRROR}/api/v1/topics/${reg.topic}`).catch(() => null);
+    claim(!!(t && t.submit_key?.key === reg.public_key), `A second agent: the risk agent ${ACC(reg.account)} publishes signed signals on its own topic ${TOP(reg.topic)}`,
+      `registered on the trail ${S(regMsg.seq)}; topic submit key = the risk agent's registered key: ${t?.submit_key?.key === reg.public_key}`);
+    for (let url = `${MIRROR}/api/v1/topics/${reg.topic}/messages?limit=100&order=asc`, n = 0; url && n < 20; n++) {
+      const r = await getJson(url);
+      for (const m of r.messages || []) { let body = null; try { body = JSON.parse(Buffer.from(m.message, 'base64').toString('utf8')); } catch { /* unparsed */ } riskMsgs.set(m.sequence_number, { seq: m.sequence_number, ts: m.consensus_timestamp, payer: m.payer_account_id, body }); }
+      url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
+    }
+  }
+  const seenSeq = new Set();
+  for (const d of paid) {
+    const pid = mirrorTxId(d.body.paid);
+    const pay = pid ? (await getJson(`${MIRROR}/api/v1/transactions/${pid}`).catch(() => ({}))).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') || null : null;
+    const seq = Number((/@(\d+)$/.exec(String(d.body.sig?.risk || '')) || [])[1]);
+    const c = checkRiskPayment({ decision: d, pay, signal: riskMsgs.get(seq) || null, reg, ids: { agent: COSIGN.agent } });
+    const dup = seenSeq.has(seq); seenSeq.add(seq);
+    if (c.ok && !dup) riskOk++;
+    const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+    claim(c.ok && !dup, `Risk signal #${safe(seq)} used by ${safe(d.body.id)} was verified and paid for once`,
+      `signal ${safe(d.body.sig?.risk)} on ${reg ? TOP(reg.topic) : 'unregistered topic'}; payment ${pay ? L(`${(pay.transfers || []).find((x) => x.account === reg?.account)?.amount / 1e8} HBAR`, `https://hashscan.io/testnet/transaction/${pay.consensus_timestamp}`) : 'not found'} ${pay ? T(pay.consensus_timestamp) : ''}; decision ${S(d.seq)}${dup ? '; DUPLICATE payment for the same signal' : ''}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+  }
+}
+if (RISK_MIN != null) claim(riskOk >= RISK_MIN, `At least ${RISK_MIN} risk-agent signal(s) used, verified and paid`, `${riskOk}`);
 
 // 8 the hourly loop (optional: --loop N)
 const holds = msgs.filter((m) => m.body?.by === 'loop' && ['hold', 'proposal', 'refused'].includes(m.body?.type));

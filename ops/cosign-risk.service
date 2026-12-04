@@ -1,0 +1,19 @@
+# Cosign risk agent: one signed regime signal on its own HCS topic (scripts/risk-agent.mjs publish). Started by cosign-risk.timer.
+# Install (user units):  cp ops/cosign-risk.service ops/cosign-risk.timer ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now cosign-risk.timer
+[Unit]
+Description=Cosign risk agent: one signed regime signal on its own HCS topic
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/ethglobal-agentic/cosign
+Environment=COSIGN_LIVE=1
+Environment=COSIGN_LOOP_DIR=/data/ethglobal-agentic/cosign-loop
+ExecStart=/usr/bin/node scripts/risk-agent.mjs publish
+TimeoutStartSec=5min
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0027

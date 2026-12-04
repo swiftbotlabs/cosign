@@ -9,7 +9,7 @@
 import {
   AccountAllowanceApproveTransaction, AccountId, ContractExecuteTransaction, ContractId, Hbar, TransferTransaction,
 } from '@hiero-ledger/sdk';
-import { IDS, longZero, MIRROR, getJson } from './market.mjs';
+import { IDS, longZero, MIRROR, getJson, ethCall } from './market.mjs';
 import { buyCalldata } from './hedera.mjs';
 
 const tinybars = (hbar) => BigInt(Math.round(hbar * 1e8));
@@ -58,4 +58,18 @@ export async function readAllowance({ treasury, agent }) {
   const a = (r.allowances || []).find((x) => x.owner === treasury && x.spender === agent);
   if (!a) return null;
   return { granted_hbar: Number(a.amount_granted) / 1e8, remaining_hbar: Number(a.amount) / 1e8, since: a.timestamp?.from ?? null };
+}
+
+/**
+ * Gas estimate (mirror node, read-only) for the exact autonomous buy: sent by the agent, paid out to the treasury. Paying out to the agent
+ * itself would add a token auto-association and estimate ~1.02M; to the treasury (already associated) it estimates ~217k. null on failure.
+ */
+export async function estimateAutonomousGas({ fromEvm, treasury, amount = 1 }) {
+  try {
+    const amountInRaw = tinybars(amount);
+    const data = buyCalldata({ to: 'SAUCE', amountInRaw, minOutRaw: 1n, recipient: longZero(treasury), deadlineSec: Math.floor(Date.now() / 1000) + 600 });
+    const r = await ethCall({ from: fromEvm, to: longZero(IDS.router), data, value: Number(amountInRaw), gas: 1_500_000, estimate: true });
+    const est = Number(BigInt(r.result));
+    return est > 0 && est < 15_000_000 ? est : null;
+  } catch { return null; }
 }

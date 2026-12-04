@@ -1,0 +1,10 @@
+# Every hour at :20, five minutes before the Cosign loop (cosign-loop.timer), so each Cosign cycle has a fresh signal.
+[Unit]
+Description=Cosign risk agent: hourly signal
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -10,6 +10,8 @@
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   policy v1|v2          owner switches the policy: owner key signs the new hash, the agent posts it on the trail (live)
 //   grant-tier <hbar>     treasury grants the agent an HBAR allowance for the autonomy tier (both keys sign; 0 revokes) (live)
+//   finish-auto <id>      finish an autonomous move interrupted between its swap and the reimbursement (reads the ledger first)
+//   risk-register         post the risk agent's account, topic and public key on the trail (after checking them on the ledger) (live)
 //   signals               print the v2 inputs: pool trend/volatility, HBAR/USD, headlines, risk agent signal, allowance, fees (read-only)
 //   status                print state
 // The hourly loop (scripts/loop.mjs) imports doPropose, expireStale and the state helpers from here.
@@ -30,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { readSignals, signalsCompact } from './signals.mjs';
 import { planOptionsV2, differsFromBand, overrideBody } from './judgment.mjs';
 import { buyGasLimit } from './fees.mjs';
-import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant } from './autonomy.mjs';
+import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas } from './autonomy.mjs';
 import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR } from './risk.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -201,9 +203,9 @@ export async function readV2Inputs({ agentId, treasuryId, market }) {
     readRiskSignal(readRiskCfg()),
     treasuryId ? readAllowance({ treasury: treasuryId, agent: agentId }).catch(() => null) : null,
     gasPriceTinybar(),
-    estimateBuyGas({ fromEvm: keys.agentEvm, proposal: { from: 'HBAR', to: 'SAUCE', amount: 1 }, minOutRaw: 1n }),
+    treasuryId ? estimateAutonomousGas({ fromEvm: keys.agentEvm, treasury: treasuryId }) : null,
   ]);
-  const fee_inputs = { gas_price_tinybar: gasPrice, hbar_usd: market.hbar_usd, buy_gas_limit: buyGasLimit(est.estimate, policy.fees), gas_estimate: est.estimate };
+  const fee_inputs = { gas_price_tinybar: gasPrice, hbar_usd: market.hbar_usd, buy_gas_limit: buyGasLimit(est, policy.fees), gas_estimate: est };
   return { signals, risk, allowance, fee_inputs };
 }
 
@@ -342,6 +344,35 @@ async function runAutonomous(client, rec, { q, agentId }) {
   return rec;
 }
 
+/** Autonomous moves that started but did not finish (the process died between the swap and the reimbursement). */
+export function listInterrupted() {
+  return fs.readdirSync(PROPS).filter((f) => /^p-[a-z0-9-]{1,40}\.json$/.test(f))
+    .map((f) => JSON.parse(fs.readFileSync(new URL(f, PROPS))))
+    .filter((r) => r.status === 'autonomous_pending' && r.autonomous?.swap_tx);
+}
+
+/** Finish an interrupted autonomous move from the ledger: a swap that succeeded is reimbursed and posted; one that failed is closed. */
+async function finishAutonomous(client, id) {
+  const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
+  if (rec.status !== 'autonomous_pending' || !rec.autonomous?.swap_tx) throw new Error(`proposal ${id} is ${rec.status}, not an interrupted autonomous move`);
+  const got = await receivedInTx({ scheduledTxId: rec.autonomous.swap_tx, token: 'SAUCE' });
+  if (got.result !== 'SUCCESS') {
+    rec.status = 'autonomous_failed';
+    rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id, ok: false, step: 'swap', error: `swap ${got.result}`, swap_tx: rec.autonomous.swap_tx } }));
+    save(rec); log(id, 'closed: swap', got.result); return;
+  }
+  const agentId = client.operatorAccountId.toString(); const p = rec.proposal;
+  const rb = await submit(await buildReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw: BigInt(rec.autonomous.amount_in_raw), memo: `Cosign ${id}: repay ${rec.autonomous.swap_tx}` }), client, 'approved reimbursement');
+  const left = await readAllowance({ treasury: s.treasury, agent: agentId }).catch(() => null);
+  const c = compare({ expected: p.expected_out, minimum: Number(rec.autonomous.min_out_raw) / 10 ** DEC.SAUCE, actual: got.received, tolerance: 0.01 });
+  Object.assign(rec.autonomous, { executed_at: got.executed_at, consensus: got.consensus, actual_out: got.received, gas_used: got.gas_used, reimburse_tx: rb.txId, allowance_left_hbar: left?.remaining_hbar ?? null, reconciliation: { expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok, reason: c.reason } });
+  rec.status = 'executed_autonomous';
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'autonomous', body: { id, ok: true, amount: p.amount, from: p.from, to: p.to, out: got.received, recipient: s.treasury, swap_tx: rec.autonomous.swap_tx, reimburse_tx: rb.txId, signed_by: 'agent only (R11 tier)', allowance_left: rec.autonomous.allowance_left_hbar, finished_late: true } }));
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reconciliation', body: { id, result: 'SUCCESS', expected: p.expected_out, actual: got.received, deviation_pct: c.deviation_pct, ok: c.ok } }));
+  if (!s.history.some((h) => h.id === id)) s.history.push({ at: Date.now(), hbar_value: p.amount, id, route: 'autonomous' });
+  writeState(s); save(rec); log(id, 'finished', JSON.stringify(rec.autonomous));
+}
+
 /** The owner switches the policy: the owner key signs the new policy hash, the agent posts it on the trail, then state records it. */
 async function switchPolicy(client, which) {
   const file = which === 'v2' ? 'policy-v2.json' : which === 'v1' ? 'policy.json' : null;
@@ -461,6 +492,17 @@ async function main() {
       log('router allowance', amt, 'SAUCE', r.txId);
     }
     else if (cmd === 'policy') await switchPolicy(client, arg);
+    else if (cmd === 'finish-auto') await finishAutonomous(client, arg);
+    else if (cmd === 'risk-register') {
+      // put the risk agent's public coordinates on Cosign's trail, after checking them on the ledger (its account key and topic submit key)
+      const s = readState(); const r = readRiskCfg(); if (!r) throw new Error('no valid data/risk.json (run scripts/risk-agent.mjs create)');
+      const [a, t] = await Promise.all([getJson(`${MIRROR}/api/v1/accounts/${r.account}`), getJson(`${MIRROR}/api/v1/topics/${r.topic}`)]);
+      if (a.key?.key !== r.public_key || t.submit_key?.key !== r.public_key) throw new Error('risk account key or topic submit key does not match data/risk.json');
+      const body = { account: r.account, topic: r.topic, public_key: r.public_key, price_hbar: RISK_PRICE_HBAR, role: 'independent risk agent: signed regime signals, paid per signal used' };
+      if (!LIVE) { log('dry: would post risk-agent', JSON.stringify(body)); return; }
+      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'risk-agent', body });
+      log('risk agent registered on the trail, seq', m.seq);
+    }
     else if (cmd === 'grant-tier') {
       // the treasury (2-of-2) grants the agent an HBAR allowance for the autonomy tier: both keys sign; 0 revokes it
       const s = readState(); const amt = Number(arg); const cap = JSON.parse(fs.readFileSync(new URL('policy-v2.json', ROOT))).autonomy.max_allowance_hbar;
