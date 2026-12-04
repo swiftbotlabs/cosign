@@ -29,7 +29,7 @@ executed moves stayed inside R2, R3 and R5; the refused proposals are on the tra
 fails. A copy of the repo with one planted change (the per-move limit cut to 0.5 HBAR in `policy.json`) fails 3 claims.
 `--loop <n>` adds "at least n hourly decisions on the trail" and `--identity` adds the on-chain identity check below.
 
-Result on 2026-12-04: 16 of 16 claims PASS. [AFTER-RUN: re-run with `--loop <n> --identity` and paste the last line here.]
+Result on 2026-12-04 after the sixth hourly cycle, `node scripts/verify-claims.mjs --loop 6 --identity`: **18/18 claims PASS**.
 
 ## What this shows that most agent demos don't
 
@@ -53,7 +53,7 @@ Result on 2026-12-04: 16 of 16 claims PASS. [AFTER-RUN: re-run with `--loop <n> 
 | Agent / operator account | `0.0.11689387` | [account](https://hashscan.io/testnet/account/0.0.11689387) |
 | SaucerSwap V2 SwapRouter / QuoterV2 | `0.0.1414040` / `0.0.1390002` | pool WHBAR/SAUCE, fee 0.30% |
 | Policy in force (sha256 of `policy.json`, posted as trail message #1) | `704bceae…aac6ea` | [trail #1](https://hashscan.io/testnet/topic/0.0.11717630) |
-| Agent identity (HCS-14 UAID in an HCS-11 profile, HCS-1 topic) | [AFTER-RUN: `0.0.<x>`] | [see below](#agent-identity-on-chain-hcs-14) |
+| Agent identity (HCS-14 UAID in an HCS-11 profile, HCS-1 topic) | [`0.0.11723203`](https://hashscan.io/testnet/topic/0.0.11723203) | [see below](#agent-identity-on-chain-hcs-14) |
 
 Runs (each row is a proposal record in `data/proposals/` and messages on the trail):
 
@@ -66,6 +66,7 @@ Runs (each row is a proposal record in `data/proposals/` and messages on the tra
 | 2026-12-03 20:18 | `p-1796329110811` (openai/gpt-oss-120b) | sell 23.75 SAUCE -> HBAR (SAUCE was 28.55%), said 0.4925 | **refused R7** | nothing scheduled: live quote 0.4894209 | trail #11 |
 | 2026-12-04 03:18 | `p-1796354288008` (gemini-3-flash-preview) | sell 23.745593 SAUCE -> HBAR (SAUCE was 28.55%), said 0.48947135 | pass, option sell-100 | executed 03:18, got 0.48947135 vs 0.48947135 expected (0%) | [schedule](https://hashscan.io/testnet/schedule/0.0.11722585), [swap](https://hashscan.io/testnet/transaction/1796354312.268528158), trail #12-#15 |
 | 2026-12-04 03:50 | `p-1796356226533` (gemini-3-flash-preview) | buy 0.663453 HBAR -> SAUCE (SAUCE was 12.69%), said 31.992779 | pass, option buy-100 | executed 03:51, got 31.992779 vs 31.992779 expected (0%) | [schedule](https://hashscan.io/testnet/schedule/0.0.11722883), [swap](https://hashscan.io/testnet/transaction/1796356262.178439105), trail #17-#20 |
+| 2026-12-04 04:22 to 09:24 | hourly loop, 6 cycles | hold each time (SAUCE 21.82-21.82%, inside 15-25%) | pass | no move: one HCS message per hold | trail #22-#27 |
 <!-- runs:end -->
 
 Two honest notes from these runs. The first live reconciliation read 0 SAUCE (it looked at the parent transaction's token list; HTS
@@ -96,7 +97,11 @@ waiting for the owner; one cycle at a time (lock file) and 10 minutes at most. E
 2026-12-04T04:07:18.822Z rc=0 mode=dry decision=hold id=p-1796357242820 sauce_share=21.82% hcs_seq=- operator_hbar=1.909 schedules_24h=0/2 posts_24h=0/36 fails=0 why="SAUCE is 21.82% of the treasury and no option passes the policy."
 ```
 
-(That line is a dry run: nothing sent.) [AFTER-RUN: live since <start UTC>: <n> cycles, <holds> holds, trail #<a>-#<b>; last log line.]
+(That line is a dry run: nothing sent.) Live since 2026-12-04 04:22 UTC: 6 hourly cycles to 09:24 UTC, 6 holds (SAUCE stayed at 21.82%, inside the 15-25% band, so no trade was proposed), each posted on the trail as messages #22 to #27. Last log line:
+
+```
+2026-12-04T09:24:26.493Z rc=0 mode=live decision=hold id=p-1796376278195 sauce_share=21.82% hcs_seq=27 operator_hbar=1.43 schedules_24h=0/2 posts_24h=6/36 fails=0 why="The current SAUCE allocation of 21.82% is within the target band of 15% to 25%."
+```
 
 ## Agent identity on chain (HCS-14)
 
@@ -114,7 +119,7 @@ a submit key and no admin key, so it can never be changed. The agent account's m
 and the profile names the treasury, the trail topic and the policy hash. The registration is also posted on the trail as `identity`.
 The owner page shows the identity in its footer.
 
-[AFTER-RUN: profile topic `0.0.<x>` (HashScan link), account memo, trail message #<n>.] Check: `node scripts/identity.mjs --check`.
+Profile topic [`0.0.11723203`](https://hashscan.io/testnet/topic/0.0.11723203) (no admin key, so it can never change), account memo `hcs-11:hcs://1/0.0.11723203` on [`0.0.11689387`](https://hashscan.io/testnet/account/0.0.11689387), registration on the trail as message #21. Check: `node scripts/identity.mjs --check`.
 
 Plainly: `protocol` is `rest` because the agent's only interface is the owner page's HTTP API (`server.mjs`); it runs no HCS-10
 inbound or outbound topics. The HCS-14 text gives no worked hash example, so the tests pin our reading of it: compact JSON with
