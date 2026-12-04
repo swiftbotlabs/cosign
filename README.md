@@ -100,7 +100,16 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   stressed, with a 0-100 score from a published formula), signs the signal with its key and posts it. Cosign reads the newest signal,
   checks the topic's submit key, the payer and the signature, uses it only if it is under 90 minutes old, pays 0.01 HBAR for each
   new signal it reads for a decision (memo `cosign pays risk signal <topic>#<seq>`, once per signal), and cites it in the decision.
-- **Paid agent-to-agent signal, x402-style** (`scripts/risk-server.mjs`, `src/x402.mjs`). The risk agent also serves its signal
+- **Paid agent-to-agent signal, standard x402 v2** (`scripts/risk-server.mjs` with `COSIGN_X402=2`, `src/x402v2.mjs`). Since 4 Dec (19:52 UTC) the risk
+  agent's `GET /signal` speaks x402 protocol v2: a `402` with a `PAYMENT-REQUIRED` header (scheme `exact`, network `hedera:testnet`,
+  asset HBAR `0.0.0`, amount 1,000,000 tinybar, `payTo` = the risk agent, `extra.feePayer` = the facilitator's fee payer, `extra.signal` =
+  the signal sold). Cosign signs one TransferTransaction with `@x402/hedera`'s `ExactHederaScheme` (agent -> risk agent, exactly the price,
+  transaction id = the fee payer) and retries with `PAYMENT-SIGNATURE`; the server has the public x402 facilitator
+  (api.testnet.blocky402.com) `/verify` and `/settle` it, then returns the signed signal with a `PAYMENT-RESPONSE` header. Cosign trusts
+  the receipt only after it reads the settled transfer on the mirror node (agent debited exactly the price, the facilitator paid the fee),
+  and cites the transaction in the decision. First v2 purchase: signal 0.0.11728338#9, decision `p-1796413953922` (trail #63), settled by fee payer
+  `0.0.7162784`: [0.0.7162784@1796413935.683040884](https://hashscan.io/testnet/transaction/1796413942.115678489). `verify-claims --x402v2 1` checks it. Before that (rounds 4-5) it was the x402-style flow below.
+- **Earlier: paid agent-to-agent signal, x402-style** (`src/x402.mjs`, still served with `COSIGN_X402` unset). The risk agent also serves its signal
   over HTTP. `GET /signal` answers `402 Payment Required` with x402-shaped requirements (`x402Version`, `accepts[{ scheme: "exact",
   network: "hedera-testnet", maxAmountRequired` in tinybars, `payTo` = the risk agent's account, `asset: "HBAR"`, `resource`,
   `maxTimeoutSeconds` }]) and a fresh nonce. Cosign (`propose` with `COSIGN_RISK_URL` set) pays with one CryptoTransfer whose memo
@@ -154,16 +163,16 @@ guard. The network bounds the worst case to the allowance; a contract could expr
 ## The claims, checked: pinned output with HashScan links
 
 <!-- claims:start -->
-Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --customer 1 --md`, run 2026-12-04T14:00:05Z against the public testnet mirror node: **38/38 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --customer 1 --md --readme`.
+Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md`, run 2026-12-04T19:53:39Z against the public testnet mirror node: **47/47 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md --readme`.
 
 1. **PASS** Treasury [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) needs 2 of 2 keys: the agent's and the owner's  
    threshold 2 of 2 ECDSA keys; agent key (= account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)) 0273cb6ecc… is one, owner key 02c6f2691b… the other
-2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 54 messages, sequence 1..54 without gaps  
+2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 63 messages, sequence 1..63 without gaps  
    submit key = agent key: true; contiguous: true; every message paid by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) and parses as a Cosign record: true
 3. **PASS** The policy in this repo (policy.json) is the one the agent published first on the trail  
    sha256(canonical policy.json) = 704bceae6f20336b…; trail [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) = 704bceae6f20336b… (policy, treasury 0.0.11717257, 2of2)
 4. **PASS** Every decision on the trail cites the policy in force; each policy change is signed by the owner key  
-   19 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
+   26 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
 5. **PASS** Schedule [0.0.11717730](https://hashscan.io/testnet/schedule/0.0.11717730) (p-1796325281064): the agent signed at creation; it executed only when the owner's key signed  
    payer = treasury, admin = agent key; agent signature [2026-12-03T19:14:46Z](https://hashscan.io/testnet/transaction/1796325286.919202646), owner signature [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640300), executed [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640301) (3.3 min waiting for the owner)
 6. **PASS** Swap for p-1796325281064: 1.026182 HBAR -> 53.293513 SAUCE on the SaucerSwap V2 router, paid by and paid to the treasury  
@@ -200,7 +209,9 @@ Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonom
    HBAR value per move 1.0262, 0.4895, 0.6635, 0.8484, 2.5000 (autonomous), 2.2691 (autonomous); minutes between moves 480, 32, 458, 56, 62; limits of the policy each move was made under
 22. **PASS** The guard's refusals are on the trail, and nothing was scheduled for them  
    [#10](https://hashscan.io/testnet/transaction/1796329033.513475104) [2026-12-03T20:17:13Z](https://hashscan.io/testnet/transaction/1796329033.513475104) swap 23.73416 SAUCE->HBAR said 0.492084: refused R7 (gemini-3-flash-preview)  
-   [#11](https://hashscan.io/testnet/transaction/1796329111.993467056) [2026-12-03T20:18:31Z](https://hashscan.io/testnet/transaction/1796329111.993467056) swap 23.75 SAUCE->HBAR said 0.4925: refused R7 (openai/gpt-oss-120b)
+   [#11](https://hashscan.io/testnet/transaction/1796329111.993467056) [2026-12-03T20:18:31Z](https://hashscan.io/testnet/transaction/1796329111.993467056) swap 23.75 SAUCE->HBAR said 0.4925: refused R7 (openai/gpt-oss-120b)  
+   [#55](https://hashscan.io/testnet/transaction/1796394461.929672673) [2026-12-04T14:27:41Z](https://hashscan.io/testnet/transaction/1796394461.929672673) swap 1.171441 HBAR->SAUCE said 56.446355 vs quote 56.446355: refused R10 (openai/gpt-oss-120b)  
+   [#57](https://hashscan.io/testnet/transaction/1796398094.201962872) [2026-12-04T15:28:14Z](https://hashscan.io/testnet/transaction/1796398094.201962872) swap 1.165852 HBAR->SAUCE said 56.121176 vs quote 56.121176: refused R10 (openai/gpt-oss-120b)
 23. **PASS** Owner rejection of p-1796383630132: schedule [0.0.11727769](https://hashscan.io/testnet/schedule/0.0.11727769) was deleted by the agent and never executed; the rejection is on the trail  
    proposal [#31](https://hashscan.io/testnet/transaction/1796383631.098843104), scheduled [#32](https://hashscan.io/testnet/transaction/1796383636.806852203) [2026-12-04T11:27:13Z](https://hashscan.io/testnet/transaction/1796383633.499966104); [ScheduleDelete](https://hashscan.io/testnet/transaction/1796383656.902536328) SUCCESS [2026-12-04T11:27:36Z](https://hashscan.io/testnet/transaction/1796383656.902536328); deleted true, executed never, signatures 1 (owner: never); reject [#33](https://hashscan.io/testnet/transaction/1796383658.579921057) [2026-12-04T11:27:38Z](https://hashscan.io/testnet/transaction/1796383658.579921057)
 24. **PASS** At least one owner rejection on the trail  
@@ -211,27 +222,45 @@ Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonom
    2: p-1796387109607, p-1796390841356
 27. **PASS** Override [#49](https://hashscan.io/testnet/transaction/1796390845.219096705) (p-1796390841356): the model chose 2.269134 HBAR-SAUCE (pre-buy) where the band rule said hold  
    decision [#48](https://hashscan.io/testnet/transaction/1796390843.997341358) (preemptive), drivers band, trend, volatility, fees, allowance, signals "t6":0.04,"t24":11.9,"vol":8.13,"hbar24":-0.12,"news":"0-/1+","risk":"trending-up:31@2", guard pass
-28. **PASS** At least 1 decision(s) where the model overrode the band rule  
-   1 override(s)
-29. **PASS** A second agent: the risk agent [0.0.11728337](https://hashscan.io/testnet/account/0.0.11728337) publishes signed signals on its own topic [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338)  
+28. **PASS** Override [#56](https://hashscan.io/testnet/transaction/1796394463.738149104) (p-1796394461120): the model chose 1.171441 HBAR-SAUCE (pre-buy) where the band rule said hold  
+   decision [#55](https://hashscan.io/testnet/transaction/1796394461.929672673) (preemptive), drivers band, trend, volatility, riskagent, allowance, signals "t6":0.06,"t24":11.92,"vol":8.13,"hbar24":0.85,"news":"0-/1+","risk":"trending-up:30@3", guard R10
+29. **PASS** Override [#58](https://hashscan.io/testnet/transaction/1796398095.863901104) (p-1796398090713): the model chose 1.165852 HBAR-SAUCE (pre-buy) where the band rule said hold  
+   decision [#57](https://hashscan.io/testnet/transaction/1796398094.201962872) (preemptive), drivers band, trend, volatility, allowance, signals "t6":0.16,"t24":7.91,"vol":7.38,"hbar24":-2.27,"news":"1-/2+","risk":"trending-up:32@4", guard R10
+30. **PASS** At least 1 decision(s) where the model overrode the band rule  
+   3 override(s)
+31. **PASS** A second agent: the risk agent [0.0.11728337](https://hashscan.io/testnet/account/0.0.11728337) publishes signed signals on its own topic [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338)  
    registered on the trail [#38](https://hashscan.io/testnet/transaction/1796386865.590180104); topic submit key = the risk agent's registered key: true
-30. **PASS** Risk signal #1 used by p-1796387109607 was verified and paid for once  
+32. **PASS** Risk signal #1 used by p-1796387109607 was verified and paid for once  
    signal trending-up:33@1 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796387110.570498104) [2026-12-04T12:25:10Z](https://hashscan.io/testnet/transaction/1796387110.570498104); decision [#43](https://hashscan.io/testnet/transaction/1796387112.909988820)
-31. **PASS** Risk signal #2 used by p-1796390841356 was verified and paid for once  
+33. **PASS** Risk signal #2 used by p-1796390841356 was verified and paid for once  
    signal trending-up:31@2 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796390842.219092142) [2026-12-04T13:27:22Z](https://hashscan.io/testnet/transaction/1796390842.219092142); decision [#48](https://hashscan.io/testnet/transaction/1796390843.997341358)
-32. **PASS** Risk signal #3 used by p-1796392735198 was verified and paid for once, with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)  
+34. **PASS** Risk signal #3 used by p-1796392735198 was verified and paid for once, with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)  
    signal trending-up:30@3 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796392718.895172426) [2026-12-04T13:58:38Z](https://hashscan.io/testnet/transaction/1796392718.895172426); decision [#54](https://hashscan.io/testnet/transaction/1796392736.019118656)
-33. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
-   3
-34. **PASS** At least 1 risk signal(s) paid with an x402-style payment (nonce-bound memo)  
+35. **PASS** Risk signal #4 used by p-1796398090713 was verified and paid for once  
+   signal trending-up:32@4 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796398091.548740104) [2026-12-04T15:28:11Z](https://hashscan.io/testnet/transaction/1796398091.548740104); decision [#57](https://hashscan.io/testnet/transaction/1796398094.201962872)
+36. **PASS** Risk signal #5 used by p-1796401735742 was verified and paid for once  
+   signal trending-up:31@5 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796401736.561443952) [2026-12-04T16:28:56Z](https://hashscan.io/testnet/transaction/1796401736.561443952); decision [#59](https://hashscan.io/testnet/transaction/1796401738.541552484)
+37. **PASS** Risk signal #6 used by p-1796405341668 was verified and paid for once  
+   signal trending-up:39@6 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796405342.974954104) [2026-12-04T17:29:02Z](https://hashscan.io/testnet/transaction/1796405342.974954104); decision [#60](https://hashscan.io/testnet/transaction/1796405344.653717104)
+38. **PASS** Risk signal #7 used by p-1796408944462 was verified and paid for once  
+   signal trending-up:57@7 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796408945.242711104) [2026-12-04T18:29:05Z](https://hashscan.io/testnet/transaction/1796408945.242711104); decision [#61](https://hashscan.io/testnet/transaction/1796408946.926057027)
+39. **PASS** Risk signal #8 used by p-1796412584326 was verified and paid for once  
+   signal trending-up:52@8 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796412585.147333104) [2026-12-04T19:29:45Z](https://hashscan.io/testnet/transaction/1796412585.147333104); decision [#62](https://hashscan.io/testnet/transaction/1796412586.827475104)
+40. **PASS** Risk signal #9 used by p-1796413953922 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal trending-up:52@9 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796413942.115678489) [2026-12-04T19:52:22Z](https://hashscan.io/testnet/transaction/1796413942.115678489); decision [#63](https://hashscan.io/testnet/transaction/1796413954.644694316)
+41. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
+   9
+42. **PASS** At least 1 risk signal(s) paid with standard x402 v2 (exact, hedera:testnet), settled by an x402 facilitator  
    1
-35. **PASS** Deposit [#53](https://hashscan.io/testnet/transaction/1796391722.918520104): 5 HBAR paid into the treasury by a separate (demo) customer account [0.0.11729166](https://hashscan.io/testnet/account/0.0.11729166) with its own key and fee, not by the agent account  
+43. **PASS** At least 1 risk signal(s) paid with an x402-style payment (nonce-bound memo)  
+   2
+44. **PASS** Deposit [#53](https://hashscan.io/testnet/transaction/1796391722.918520104): 5 HBAR paid into the treasury by a separate (demo) customer account [0.0.11729166](https://hashscan.io/testnet/account/0.0.11729166) with its own key and fee, not by the agent account  
    [CryptoTransfer](https://hashscan.io/testnet/transaction/1796391720.158427104) [2026-12-04T13:42:00Z](https://hashscan.io/testnet/transaction/1796391720.158427104) SUCCESS, sent and paid by 0.0.11729166; customer key 02a7c484ff… (agent 0273cb6ecc…, owner 02c6f2691b…)
-36. **PASS** At least 1 deposit(s) paid by a separate (demo) customer account  
+45. **PASS** At least 1 deposit(s) paid by a separate (demo) customer account  
    1: [#53](https://hashscan.io/testnet/transaction/1796391722.918520104)
-37. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
-   10 loop decisions (9 holds) over 9.1 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#48](https://hashscan.io/testnet/transaction/1796390843.997341358) [2026-12-04T13:27:23Z](https://hashscan.io/testnet/transaction/1796390843.997341358)
-38. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
+46. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
+   17 loop decisions (14 holds) over 15.5 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#63](https://hashscan.io/testnet/transaction/1796413954.644694316) [2026-12-04T19:52:34Z](https://hashscan.io/testnet/transaction/1796413954.644694316)
+47. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
    PASS  account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) memo points to an HCS-11 profile: "hcs-11:hcs://1/[0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203)"  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203): no admin key (immutable), submit key set (HCS-1)  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203) submit key = the agent account's key  
@@ -477,7 +506,7 @@ Extra points:
 | "Useful decision audit trail on HCS" | [Topic 0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): policy hash, every proposal, hold and refusal with the model's reasons and the guard's verdict, schedule, approval, reconciliation, pause and resume; `node scripts/trail.mjs` reads it back |
 | "On-chain agent identity using ERC-8004 or HCS-14" | HCS-14 UAID in an HCS-11 profile on the agent account ([above](#agent-identity-on-chain-hcs-14)) |
 | "Multiple agents coordinating or competing" | Policy v2: a separate risk agent (own account, key and HCS topic) publishes signed regime signals; Cosign verifies, pays per signal used and cites it ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --risk 1` |
-| "Pays for its own data via x402" | x402-style: the risk agent's `GET /signal` answers 402 with payment requirements; Cosign pays 0.01 HBAR with a transfer whose memo binds the server's nonce, retries with `X-PAYMENT`, and the server verifies it on the mirror node (no facilitator) before serving the signed signal ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --x402 1` |
+| "Pays for its own data via x402" | **Standard x402 v2** (`exact`, `hedera:testnet`), settled by the public blocky402 facilitator: Cosign signs the transfer with `@x402/hedera`, the facilitator submits it; first purchase [0.0.7162784@1796413935.683040884](https://hashscan.io/testnet/transaction/1796413942.115678489) for signal 0.0.11728338#9, decision `p-1796413953922`; `verify-claims --x402v2 1`. Before 5 Dec, x402-style: the risk agent's `GET /signal` answers 402 with payment requirements; Cosign pays 0.01 HBAR with a transfer whose memo binds the server's nonce, retries with `X-PAYMENT`, and the server verifies it on the mirror node (no facilitator) before serving the signed signal ([above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)); `verify-claims --x402 1` |
 
 The prize page's own idea list includes this design: "Treasury agent. Proposes moves for a multisig to approve, then executes them
 once signed."
@@ -517,8 +546,9 @@ once signed."
 - In this demo the owner key sits on the same machine as the page's server (the page calls `src/agent.mjs approve` in a child
   process). In production the owner signs `ScheduleSign` on their own device or wallet; the scheduled transaction id is all it needs.
 - Sells need a standing, capped allowance (100 SAUCE) from the treasury to the router, signed by both keys at setup.
-- The paid signal is x402-style, not x402 with a facilitator: the payment is a plain Hedera transfer Cosign submits itself and the
-  risk agent's server only verifies on the mirror node. The signal is also published on the risk agent's HCS topic (that is what
+- The paid signal now settles through a third-party x402 facilitator (blocky402, testnet), so it depends on that service being up; if it
+  is not, the decision reads the same signal from the risk topic and pays nothing over HTTP. The earlier x402-style flow (a plain Hedera
+  transfer Cosign submitted itself, verified by the server on the mirror node) stays in `src/x402.mjs`. The signal is also published on the risk agent's HCS topic (that is what
   makes it auditable), so the paywall sells timely delivery over HTTP, not secrecy. The autonomy tier is buy-only. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
   JS SDK and the mirror node directly.
 - The hourly loop proposes; it does not co-sign. If the owner is away, proposals expire after 30 minutes and the agent holds.
