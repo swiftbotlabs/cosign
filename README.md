@@ -309,7 +309,7 @@ Hedera "Smartest DeFi Agent", qualification requirements (quoted from the live p
 |---|---|
 | "An AI agent that decides on and executes at least one DeFi action on Hedera testnet or mainnet, such as a trade, order, deposit, repayment or vote." | Three model-chosen swaps executed on SaucerSwap V2 after the owner's co-sign: [buy 3 Dec](https://hashscan.io/testnet/transaction/1796325484.678640301), [sell 4 Dec](https://hashscan.io/testnet/transaction/1796354312.268528158), [buy 4 Dec](https://hashscan.io/testnet/transaction/1796356262.178439105); `node scripts/verify-claims.mjs` |
 | "Public GitHub repo with a README covering setup, architecture and how the agent makes its decisions." | This file: [Setup](#setup), [Architecture](#architecture), [How the agent decides](#how-the-agent-decides) |
-| "Demo video of five minutes or less showing the agent making a decision and acting on it." | [youtu.be/JQSpwP-FeCE](https://youtu.be/JQSpwP-FeCE) (under 5 minutes): the first 20 seconds show the owner's co-sign, the execution on HashScan and a guard refusal |
+| "Demo video of five minutes or less showing the agent making a decision and acting on it." | [youtu.be/xkeBX_gTF8A](https://youtu.be/xkeBX_gTF8A) (4:30): the first 15 seconds show the owner co-signing on a phone and the executed swap on HashScan; later segments show a guard refusal and the owner rejecting a proposal (schedule deleted, never executed) |
 
 Extra points:
 
