@@ -123,7 +123,13 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   and the SAUCE share against the band (with a live quoter price), the allowance left, the hourly loop's last decision, the risk
   agent's newest signal and the last 15 trail messages decoded, each linked to HashScan. When a decision's model call fell back
   (e.g. Gemini answered 503), the trail says so (`fallback`) and the page shows it next to the model.
-<!-- r5-results -->
+**Round 5, 4 Dec (live on testnet):**
+- **Override on its own schedule:** in the 13:26 UTC hourly cycle the band rule said hold (SAUCE 15.88%, inside 15-25%); the agent chose a pre-emptive 2.269134 HBAR buy on the +11.9% 24 h trend, inside the autonomy tier. Trail #48 proposal, #49 override (both answers), #50 the swap on the agent key ([tx](https://hashscan.io/testnet/transaction/1796390847.139131104)), #51 reconciliation 0%. Gemini answered 503 at that moment, so the decision came from the fallback model `openai/gpt-oss-120b`.
+- **Allowance re-granted** by both keys, 5 HBAR, trail #52.
+- **A separate (demo) customer account** `0.0.11729166` with its own key paid 5 HBAR into the treasury, trail #53 ([tx](https://hashscan.io/testnet/transaction/1796391720.158427104)). We created and funded it; it is not an outside customer.
+- **x402-style paid signal:** the risk agent's signal is sold behind HTTP 402 (`scripts/risk-server.mjs`); Cosign paid 0.01 HBAR with a nonce-bound memo, the server checked the payment on the mirror node and delivered signal #3; the decision (#54, hold) cites it. Payment: [0.0.11689387@1796392710.945323389](https://hashscan.io/testnet/transaction/1796392718.895172426). Settlement is Hedera-native, checked on the mirror node, with no facilitator.
+- **Live page:** https://apps.swiftbotlab.workers.dev/cosign/ reads the treasury, the allowance, the risk signal and the last 15 trail messages from the mirror node in your browser.
+
 
 **Why a threshold key plus a network allowance, rather than limits in a contract.** With contract-only limits (a vault or a
 smart-account module), the funds sit in a contract and the limits are code the agent's key calls into: they hold only if that code
@@ -148,16 +154,16 @@ guard. The network bounds the worst case to the allowance; a contract could expr
 ## The claims, checked: pinned output with HashScan links
 
 <!-- claims:start -->
-Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 1 --risk 1 --md`, run 2026-12-04T12:38:27Z against the public testnet mirror node: **30/30 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 1 --risk 1 --md --readme`.
+Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --customer 1 --md`, run 2026-12-04T14:00:05Z against the public testnet mirror node: **38/38 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --customer 1 --md --readme`.
 
 1. **PASS** Treasury [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) needs 2 of 2 keys: the agent's and the owner's  
    threshold 2 of 2 ECDSA keys; agent key (= account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)) 0273cb6ecc… is one, owner key 02c6f2691b… the other
-2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 47 messages, sequence 1..47 without gaps  
+2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 54 messages, sequence 1..54 without gaps  
    submit key = agent key: true; contiguous: true; every message paid by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) and parses as a Cosign record: true
 3. **PASS** The policy in this repo (policy.json) is the one the agent published first on the trail  
    sha256(canonical policy.json) = 704bceae6f20336b…; trail [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) = 704bceae6f20336b… (policy, treasury 0.0.11717257, 2of2)
 4. **PASS** Every decision on the trail cites the policy in force; each policy change is signed by the owner key  
-   17 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
+   19 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
 5. **PASS** Schedule [0.0.11717730](https://hashscan.io/testnet/schedule/0.0.11717730) (p-1796325281064): the agent signed at creation; it executed only when the owner's key signed  
    payer = treasury, admin = agent key; agent signature [2026-12-03T19:14:46Z](https://hashscan.io/testnet/transaction/1796325286.919202646), owner signature [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640300), executed [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640301) (3.3 min waiting for the owner)
 6. **PASS** Swap for p-1796325281064: 1.026182 HBAR -> 53.293513 SAUCE on the SaucerSwap V2 router, paid by and paid to the treasury  
@@ -188,28 +194,44 @@ Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonom
    4 executed: p-1796325281064, p-1796354288008, p-1796356226533, p-1796383727390
 19. **PASS** Autonomous move for p-1796387109607: 2.5 HBAR -> 120.505471 SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance  
    swap [CONTRACTCALL](https://hashscan.io/testnet/transaction/1796387115.432427853) [2026-12-04T12:25:15Z](https://hashscan.io/testnet/transaction/1796387115.432427853) sent by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387), recipient treasury; repaid by [approved transfer](https://hashscan.io/testnet/transaction/1796387128.196767268) [2026-12-04T12:25:28Z](https://hashscan.io/testnet/transaction/1796387128.196767268); trail [#44](https://hashscan.io/testnet/transaction/1796387131.453058193)
-20. **PASS** Executed moves stayed inside the policy: <= 2 HBAR each (R2), <= 5 HBAR per 24 h (R3), >= 30 min apart (R5)  
-   HBAR value per move 1.0262, 0.4895, 0.6635, 0.8484, 2.5000 (autonomous); minutes between moves 480, 32, 458, 56; limits of the policy each move was made under
-21. **PASS** The guard's refusals are on the trail, and nothing was scheduled for them  
+20. **PASS** Autonomous move for p-1796390841356: 2.269134 HBAR -> 109.354353 SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance  
+   swap [CONTRACTCALL](https://hashscan.io/testnet/transaction/1796390847.139131104) [2026-12-04T13:27:27Z](https://hashscan.io/testnet/transaction/1796390847.139131104) sent by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387), recipient treasury; repaid by [approved transfer](https://hashscan.io/testnet/transaction/1796390859.199681163) [2026-12-04T13:27:39Z](https://hashscan.io/testnet/transaction/1796390859.199681163); trail [#50](https://hashscan.io/testnet/transaction/1796390869.399738104)
+21. **PASS** Executed moves stayed inside the policy: <= 2 HBAR each (R2), <= 5 HBAR per 24 h (R3), >= 30 min apart (R5)  
+   HBAR value per move 1.0262, 0.4895, 0.6635, 0.8484, 2.5000 (autonomous), 2.2691 (autonomous); minutes between moves 480, 32, 458, 56, 62; limits of the policy each move was made under
+22. **PASS** The guard's refusals are on the trail, and nothing was scheduled for them  
    [#10](https://hashscan.io/testnet/transaction/1796329033.513475104) [2026-12-03T20:17:13Z](https://hashscan.io/testnet/transaction/1796329033.513475104) swap 23.73416 SAUCE->HBAR said 0.492084: refused R7 (gemini-3-flash-preview)  
    [#11](https://hashscan.io/testnet/transaction/1796329111.993467056) [2026-12-03T20:18:31Z](https://hashscan.io/testnet/transaction/1796329111.993467056) swap 23.75 SAUCE->HBAR said 0.4925: refused R7 (openai/gpt-oss-120b)
-22. **PASS** Owner rejection of p-1796383630132: schedule [0.0.11727769](https://hashscan.io/testnet/schedule/0.0.11727769) was deleted by the agent and never executed; the rejection is on the trail  
+23. **PASS** Owner rejection of p-1796383630132: schedule [0.0.11727769](https://hashscan.io/testnet/schedule/0.0.11727769) was deleted by the agent and never executed; the rejection is on the trail  
    proposal [#31](https://hashscan.io/testnet/transaction/1796383631.098843104), scheduled [#32](https://hashscan.io/testnet/transaction/1796383636.806852203) [2026-12-04T11:27:13Z](https://hashscan.io/testnet/transaction/1796383633.499966104); [ScheduleDelete](https://hashscan.io/testnet/transaction/1796383656.902536328) SUCCESS [2026-12-04T11:27:36Z](https://hashscan.io/testnet/transaction/1796383656.902536328); deleted true, executed never, signatures 1 (owner: never); reject [#33](https://hashscan.io/testnet/transaction/1796383658.579921057) [2026-12-04T11:27:38Z](https://hashscan.io/testnet/transaction/1796383658.579921057)
-23. **PASS** At least one owner rejection on the trail  
+24. **PASS** At least one owner rejection on the trail  
    1 reject message(s): [#33](https://hashscan.io/testnet/transaction/1796383658.579921057)
-24. **PASS** Autonomy tier: the treasury granted the agent 5 HBAR on the ledger (cap 5); no autonomous move went above it  
-   allowance [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) -> [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387): granted 5 HBAR [2026-12-04T12:21:19Z](https://hashscan.io/testnet/transaction/1796386879.876219165), left 2.5; grant on the trail [#40](https://hashscan.io/testnet/transaction/1796386881.550206104) (matches); 1 approved debit(s) of the treasury, 2.5 HBAR since the grant, each <= tier 2.5 HBAR
-25. **PASS** At least 1 autonomous move(s) checked on the ledger  
-   1: p-1796387109607
-26. **PASS** A second agent: the risk agent [0.0.11728337](https://hashscan.io/testnet/account/0.0.11728337) publishes signed signals on its own topic [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338)  
+25. **PASS** Autonomy tier: the treasury granted the agent 5 HBAR on the ledger (cap 5); no autonomous move went above it  
+   allowance [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) -> [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387): granted 5 HBAR [2026-12-04T13:41:45Z](https://hashscan.io/testnet/transaction/1796391705.273923104), left 5; grant on the trail [#52](https://hashscan.io/testnet/transaction/1796391707.793954104) (matches); 2 approved debit(s) of the treasury, 0 HBAR since the grant, each <= tier 2.5 HBAR
+26. **PASS** At least 2 autonomous move(s) checked on the ledger  
+   2: p-1796387109607, p-1796390841356
+27. **PASS** Override [#49](https://hashscan.io/testnet/transaction/1796390845.219096705) (p-1796390841356): the model chose 2.269134 HBAR-SAUCE (pre-buy) where the band rule said hold  
+   decision [#48](https://hashscan.io/testnet/transaction/1796390843.997341358) (preemptive), drivers band, trend, volatility, fees, allowance, signals "t6":0.04,"t24":11.9,"vol":8.13,"hbar24":-0.12,"news":"0-/1+","risk":"trending-up:31@2", guard pass
+28. **PASS** At least 1 decision(s) where the model overrode the band rule  
+   1 override(s)
+29. **PASS** A second agent: the risk agent [0.0.11728337](https://hashscan.io/testnet/account/0.0.11728337) publishes signed signals on its own topic [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338)  
    registered on the trail [#38](https://hashscan.io/testnet/transaction/1796386865.590180104); topic submit key = the risk agent's registered key: true
-27. **PASS** Risk signal #1 used by p-1796387109607 was verified and paid for once  
+30. **PASS** Risk signal #1 used by p-1796387109607 was verified and paid for once  
    signal trending-up:33@1 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796387110.570498104) [2026-12-04T12:25:10Z](https://hashscan.io/testnet/transaction/1796387110.570498104); decision [#43](https://hashscan.io/testnet/transaction/1796387112.909988820)
-28. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
+31. **PASS** Risk signal #2 used by p-1796390841356 was verified and paid for once  
+   signal trending-up:31@2 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796390842.219092142) [2026-12-04T13:27:22Z](https://hashscan.io/testnet/transaction/1796390842.219092142); decision [#48](https://hashscan.io/testnet/transaction/1796390843.997341358)
+32. **PASS** Risk signal #3 used by p-1796392735198 was verified and paid for once, with an x402-style payment (the memo binds the nonce the decision names; the HTTP 402 exchange itself is not on the ledger)  
+   signal trending-up:30@3 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796392718.895172426) [2026-12-04T13:58:38Z](https://hashscan.io/testnet/transaction/1796392718.895172426); decision [#54](https://hashscan.io/testnet/transaction/1796392736.019118656)
+33. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
+   3
+34. **PASS** At least 1 risk signal(s) paid with an x402-style payment (nonce-bound memo)  
    1
-29. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
-   9 loop decisions (9 holds) over 8.1 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#46](https://hashscan.io/testnet/transaction/1796387160.778925165) [2026-12-04T12:26:00Z](https://hashscan.io/testnet/transaction/1796387160.778925165)
-30. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
+35. **PASS** Deposit [#53](https://hashscan.io/testnet/transaction/1796391722.918520104): 5 HBAR paid into the treasury by a separate (demo) customer account [0.0.11729166](https://hashscan.io/testnet/account/0.0.11729166) with its own key and fee, not by the agent account  
+   [CryptoTransfer](https://hashscan.io/testnet/transaction/1796391720.158427104) [2026-12-04T13:42:00Z](https://hashscan.io/testnet/transaction/1796391720.158427104) SUCCESS, sent and paid by 0.0.11729166; customer key 02a7c484ff… (agent 0273cb6ecc…, owner 02c6f2691b…)
+36. **PASS** At least 1 deposit(s) paid by a separate (demo) customer account  
+   1: [#53](https://hashscan.io/testnet/transaction/1796391722.918520104)
+37. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
+   10 loop decisions (9 holds) over 9.1 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#48](https://hashscan.io/testnet/transaction/1796390843.997341358) [2026-12-04T13:27:23Z](https://hashscan.io/testnet/transaction/1796390843.997341358)
+38. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
    PASS  account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) memo points to an HCS-11 profile: "hcs-11:hcs://1/[0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203)"  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203): no admin key (immutable), submit key set (HCS-1)  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203) submit key = the agent account's key  
