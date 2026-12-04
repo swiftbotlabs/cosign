@@ -146,20 +146,21 @@ export async function cosign({ client, ownerKey, scheduleId, scheduledTxId }) {
   return { tx: txId, swapStatus };
 }
 
-export async function withdraw({ client, agentKey, scheduleId }) {
+/** The agent withdraws its own schedule (ScheduleDelete, signed by the admin key = agent). `send` is for tests only. */
+export async function withdraw({ client, agentKey, scheduleId, send = submit }) {
   const tx = new ScheduleDeleteTransaction().setScheduleId(scheduleId).freezeWith(client);
   await tx.sign(agentKey);
-  return submit(tx, client, 'schedule delete');
+  return send(tx, client, 'schedule delete');
 }
 
 /** One HCS trail message. Max 1024 bytes per message on Hedera without chunking: keep records compact. */
-export async function trail({ client, agentKey, topicId, type, body }) {
+export async function trail({ client, agentKey, topicId, type, body, send = submit }) {
   const at = new Date().toISOString();
   const msg = JSON.stringify({ v: 1, app: 'cosign', type, at, ...body });
   if (Buffer.byteLength(msg) > 1024) throw new Error(`trail message ${type} is ${Buffer.byteLength(msg)} bytes > 1024`);
   const tx = new TopicMessageSubmitTransaction().setTopicId(topicId).setMessage(msg).freezeWith(client);
   await tx.sign(agentKey);
-  const { receipt, txId } = await submit(tx, client, `trail ${type}`);
+  const { receipt, txId } = await send(tx, client, `trail ${type}`);
   return { seq: Number(receipt.topicSequenceNumber), tx: txId, type, at };
 }
 

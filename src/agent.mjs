@@ -221,13 +221,21 @@ export function listAwaiting() {
     .filter((r) => r.status === 'awaiting_owner' && r.schedule?.id);
 }
 
-async function reject(client, id) {
+/**
+ * The owner said no: the agent withdraws the schedule (ScheduleDelete with its admin key), then posts `reject` on the trail with the
+ * schedule id and the delete transaction. If the delete fails nothing is posted and the record stays awaiting_owner (fail closed).
+ * `send` is for tests only (the real path submits through the send guard).
+ */
+export async function rejectProposal(client, id, { send } = {}) {
   const s = readState(); const rec = JSON.parse(fs.readFileSync(recFile(id)));
-  if (rec.status !== 'awaiting_owner' || !rec.schedule) throw new Error(`proposal ${id} is ${rec.status}`);
-  await withdraw({ client, agentKey: keys.agent, scheduleId: rec.schedule.id });
+  if (rec.status !== 'awaiting_owner' || !rec.schedule?.id) throw new Error(`proposal ${id} is ${rec.status}`);
+  const del = await withdraw({ client, agentKey: keys.agent, scheduleId: rec.schedule.id, ...(send ? { send } : {}) });
   rec.status = 'rejected_by_owner';
-  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reject', body: { id, schedule: rec.schedule.id } }));
-  save(rec); log(id, 'rejected; schedule withdrawn');
+  rec.schedule.deleted = { at: new Date().toISOString(), tx: del.txId, by: 'agent (admin key), on the owner\'s rejection' };
+  save(rec);
+  rec.trail.push(await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'reject', body: { id, schedule: rec.schedule.id, by: 'owner', withdrawn: 'ScheduleDelete (agent admin key)', delete_tx: del.txId }, ...(send ? { send } : {}) }));
+  save(rec); log(id, 'rejected by the owner; schedule', rec.schedule.id, 'deleted', del.txId, 'trail seq', rec.trail.at(-1).seq);
+  return rec;
 }
 
 async function main() {
@@ -239,7 +247,7 @@ async function main() {
     if (cmd === 'setup') await setup(client);
     else if (cmd === 'propose') await doPropose(client);
     else if (cmd === 'approve') await approve(client, arg);
-    else if (cmd === 'reject') await reject(client, arg);
+    else if (cmd === 'reject') await rejectProposal(client, arg);
     else if (cmd === 'recheck') await recheck(client, arg);
     else if (cmd === 'allow') {
       const s = readState(); const amt = Number(arg);
