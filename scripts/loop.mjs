@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// One decision cycle of the Cosign agent. A systemd --user timer runs it every 60 minutes (ops/cosign-loop.timer).
+// One decision cycle of the Cosign agent. A systemd --user timer runs it every 30 minutes (ops/cosign-loop.timer; R5's cooldown).
 //   COSIGN_LIVE=1 node scripts/loop.mjs     live: holds, refusals and proposals go on the HCS trail; a passing swap is scheduled
 //                                           (agent signs 1 of 2) and waits for the owner's co-sign
 //   node scripts/loop.mjs                   dry: same decision, nothing is sent; log and state go to <loop dir>/dry/
 // Each cycle writes ONE line to <loop dir>/loop.log (default /data/ethglobal-agentic/cosign-loop). Exit 0 = the cycle ran or was
 // rightly skipped (paused, waiting for the owner, a cap); non-zero = it failed (systemd marks the run failed; the next timer tick retries).
 // Caps (src/loop.mjs, in code): at most 2 schedules in 24 h; no schedule while the operator account holds < 3 HBAR; nothing sent
-// below 0.5 HBAR; at most 36 HCS posts in 24 h; a schedule the owner has not co-signed within 30 min is withdrawn by the agent.
+// below 0.5 HBAR; at most 72 HCS posts in 24 h; a schedule the owner has not co-signed within 30 min is withdrawn by the agent.
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
 import fs from 'node:fs';
@@ -26,12 +26,12 @@ const readLoop = () => { try { return { ...emptyLoopState(), ...JSON.parse(fs.re
 const writeLoop = (s) => { fs.writeFileSync(`${STATE}.tmp`, JSON.stringify(s, null, 2)); fs.renameSync(`${STATE}.tmp`, STATE); };
 const append = (line) => { fs.appendFileSync(LOG, line + '\n'); console.log(line); };
 
-// one cycle at a time: a lock file older than 50 min is a dead run's and is cleared
+// one cycle at a time: a cycle stops itself at 10 min, so a lock file older than 20 min is a dead run's and is cleared
 function lock() {
   try { fs.writeFileSync(LOCK, String(process.pid), { flag: 'wx' }); return true; }
   catch {
     const age = Date.now() - fs.statSync(LOCK).mtimeMs;
-    if (age > 50 * 60e3) { fs.rmSync(LOCK, { force: true }); return lock(); }
+    if (age > 20 * 60e3) { fs.rmSync(LOCK, { force: true }); return lock(); }
     return false;
   }
 }

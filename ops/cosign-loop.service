@@ -1,4 +1,4 @@
-# Cosign agent: one decision cycle (scripts/loop.mjs). Started by cosign-loop.timer every 60 minutes.
+# Cosign agent: one decision cycle (scripts/loop.mjs). Started by cosign-loop.timer every 30 minutes.
 # Install (user units):  cp ops/cosign-loop.service ops/cosign-loop.timer ~/.config/systemd/user/ && systemctl --user daemon-reload
 [Unit]
 Description=Cosign treasury agent: one decision cycle (holds, refusals and proposals go on the HCS trail)

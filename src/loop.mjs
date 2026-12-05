@@ -1,4 +1,4 @@
-// The hourly loop's rules, as pure functions (unit-tested in test/loop.test.mjs). scripts/loop.mjs runs one cycle with them.
+// The decision loop's rules (every 30 minutes since round 7: R5's cooldown is 30 min), as pure functions (unit-tested in test/loop.test.mjs). scripts/loop.mjs runs one cycle with them.
 // A cycle: read the operator balance and any proposal still waiting for the owner -> decide whether this cycle may post and may
 // schedule -> run one decision (live quotes, options, model, guard) -> the hold, refusal or proposal goes on the HCS trail.
 // Spending is capped here, in code: a hold costs one HCS message; a schedule costs the operator about 2 HBAR.
@@ -7,7 +7,7 @@ export const LOOP_LIMITS = Object.freeze({
   max_schedules_24h: 2,          // ScheduleCreate is the expensive step (~2 HBAR from the operator account)
   min_operator_hbar_schedule: 3, // below this the agent still decides and posts, but schedules nothing
   min_operator_hbar_post: 0.5,   // below this the cycle sends nothing at all (an HCS message costs well under 0.01 HBAR)
-  max_posts_24h: 36,             // HCS messages from the loop in a rolling 24 h (one per hour + expiries + slack)
+  max_posts_24h: 72,             // HCS messages from the loop in a rolling 24 h (48 half-hourly decisions + overrides, expiries, moves)
   owner_window_min: 30,          // a schedule not co-signed within this many minutes is withdrawn (stale quote)
   fail_alert_after: 3,           // consecutive failed cycles before the log line says ALERT
 });

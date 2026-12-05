@@ -294,7 +294,7 @@ async function doProposeV2(client, opts = {}) {
   log('signals', JSON.stringify(signalsCompact(signals, risk)), 'allowance', JSON.stringify(allowance));
   log('options', plan.in_band ? 'in band' : plan.direction, JSON.stringify(plan.options.map((o) => [o.id, o.amount, o.route, o.fee_share_pct, o.precheck])), 'band rule', JSON.stringify(plan.band_rule));
   if (process.env.COSIGN_MODEL === 'offline' && LIVE) throw new Error('COSIGN_MODEL=offline is for dry runs only');
-  const { proposal, model, skipped } = opts.decide ? await opts.decide({ plan, signals, risk })
+  const { proposal, model, skipped, model_version } = opts.decide ? await opts.decide({ plan, signals, risk })
     : process.env.COSIGN_MODEL === 'offline' ? offlineProposalV2(plan)
     : await propose({ policy, policy_hash, market, treasury, plan, signals, risk, history: history.map((h) => ({ minutes_ago: Math.round((Date.now() - h.at) / 60e3), hbar_value: h.hbar_value })) });
   let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
@@ -330,7 +330,7 @@ async function doProposeV2(client, opts = {}) {
   const b = plan.band_rule || {};
   const rec = { id: `p-${Date.now()}`, created_at: new Date().toISOString(), by: opts.by || 'cli', not_scheduled: blocked,
     status: !guard.ok ? 'refused_by_guard' : proposal.action === 'hold' ? 'hold' : blocked ? 'not_scheduled' : guard.route === 'autonomous' ? 'autonomous_pending' : 'awaiting_owner',
-    model, model_skipped: compactSkipped(skipped), market, treasury, options: plan, signals, risk, allowance, fee_inputs,
+    model, ...(model_version && model_version !== model ? { model_version } : {}), model_skipped: compactSkipped(skipped), market, treasury, options: plan, signals, risk, allowance, fee_inputs,
     policy: { name: policy.name, file: policyFile, hash: policy_hash, rules: policy.rules, limits: policy.limits, target: policy.target, autonomy: policy.autonomy },
     proposal, chosen_option: proposal?.option_id ?? null, live_quote: { out: q.out, hbar_value_of_in: q.hbar_value_of_in }, simulation, guard,
     v2: { sig: signalsCompact(signals, risk), band_rule: b.action === 'swap' ? `${b.amount} ${b.from}->${b.to}` : 'hold', override },

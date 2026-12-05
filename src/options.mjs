@@ -77,7 +77,9 @@ export function trailType(rec) {
 export function trailSummary(rec) {
   const p = rec.proposal || {};
   const base = { id: rec.id, action: p.action, amount: p.amount, from: p.from, to: p.to, expected_out: p.expected_out, live_quote: rec.live_quote?.out,
-    option: rec.chosen_option ?? null, sim_out: rec.simulation?.out ?? null, model: rec.model, policy_hash: rec.policy?.hash,
+    option: rec.chosen_option ?? null, sim_out: rec.simulation?.out ?? null, model: rec.model,
+    // an alias (gemini-flash-latest) names the model version that actually answered
+    ...(rec.model_version && rec.model_version !== rec.model ? { model_version: String(rec.model_version).slice(0, 40) } : {}), policy_hash: rec.policy?.hash,
     guard: rec.guard.ok ? 'pass' : rec.guard.violations.map((v) => v.rule),
     share_pct: rec.options?.share_now_pct ?? rec.treasury?.sauce_share_pct ?? null, by: rec.by || 'cli',
     // the models that failed before this one answered (fixed short vocabulary, e.g. "gemini-3-flash-preview: 503")

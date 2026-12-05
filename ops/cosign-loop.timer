@@ -1,11 +1,12 @@
-# Runs cosign-loop.service every 60 minutes. Enable: systemctl --user enable --now cosign-loop.timer
+# Runs cosign-loop.service every 30 minutes (policy R5's cooldown is 30 min, so a move is possible every cycle).
+# Enable: systemctl --user enable --now cosign-loop.timer   (switching from 60 min: cp this file, daemon-reload, restart the timer)
 [Unit]
-Description=Cosign treasury agent: hourly decision cycle
+Description=Cosign treasury agent: decision cycle every 30 minutes
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=60min
-RandomizedDelaySec=60
+OnUnitActiveSec=30min
+RandomizedDelaySec=30
 Persistent=false
 Unit=cosign-loop.service
 

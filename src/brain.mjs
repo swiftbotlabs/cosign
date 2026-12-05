@@ -82,26 +82,43 @@ export function buildPromptV2({ policy, policy_hash, market, treasury, history, 
   ].join('\n');
 }
 
-async function gemini(prompt, k, model) {
+// A model's HTTP error carries a short kind for the record (never the raw body): 429 with a per-day quota is not worth a retry today,
+// a per-minute 429 or a 503 ("high demand") usually clears after a few seconds.
+class ModelError extends Error { constructor(provider, status, daily = false) { super(`${provider} ${status}`); this.status = status; this.daily = daily; } }
+async function gemini(prompt, k, model, timeoutMs = 45000) {
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST', signal: AbortSignal.timeout(60000),
+    method: 'POST', signal: AbortSignal.timeout(timeoutMs),
     headers: { 'content-type': 'application/json', 'x-goog-api-key': k },
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }),
   });
-  if (!r.ok) throw new Error(`gemini ${r.status}`);
+  if (!r.ok) {
+    let daily = false;
+    if (r.status === 429) { try { daily = /PerDay/i.test(JSON.stringify((await r.json())?.error?.details ?? [])); } catch { /* body unreadable */ } }
+    throw new ModelError('gemini', r.status, daily);
+  }
   const j = await r.json();
-  return j.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') ?? '';
+  const text = j.candidates?.[0]?.content?.parts?.filter((p) => !p.thought).map((p) => p.text).join('') ?? '';
+  return { text, version: typeof j.modelVersion === 'string' ? j.modelVersion.slice(0, 40) : null };
 }
-async function groq(prompt, k, model) {
+async function groq(prompt, k, model, timeoutMs = 45000) {
   const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(60000),
+    method: 'POST', signal: AbortSignal.timeout(timeoutMs),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${k}` },
     body: JSON.stringify({ model, temperature: 0.2, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: prompt }] }),
   });
-  if (!r.ok) throw new Error(`groq ${r.status}`);
-  return (await r.json()).choices?.[0]?.message?.content ?? '';
+  if (!r.ok) throw new ModelError('groq', r.status);
+  const j = await r.json();
+  return { text: j.choices?.[0]?.message?.content ?? '', version: typeof j.model === 'string' ? j.model.slice(0, 40) : null };
 }
 
+/**
+ * The order models are asked in. gemini-3.5-flash first; then the newest flash alias, the lite model and the older preview (each has
+ * its own free-tier daily quota of about 20 calls on this key); Groq last. Measured from this VM on 5 Dec 2026.
+ */
+export const MODEL_CHAIN = Object.freeze([
+  ['gemini-3.5-flash', 'gemini'], ['gemini-flash-latest', 'gemini'], ['gemini-3.1-flash-lite', 'gemini'], ['gemini-3-flash-preview', 'gemini'],
+  ['openai/gpt-oss-120b', 'groq'],
+]);
 /** Models sometimes pad "reasons" with an empty string. Trim string reasons and drop the empty ones; everything else is
  * left as is for the guard (which still refuses a proposal with no reason, a non-string, an over-long reason or control characters). */
 export function normaliseReasons(p) {
@@ -123,19 +140,48 @@ export function compactSkipped(errors) {
   });
 }
 
-/** Returns { proposal (parsed, still untrusted), model, raw } or throws. */
-export async function propose(input) {
+/**
+ * Ask the chain in order. Per model: a per-minute 429 or a 503 gets ONE retry after a short backoff; a per-day 429, a timeout, bad JSON
+ * or another error moves on at once. The whole call stays inside a time budget (the loop stops itself at 10 min).
+ * Returns { proposal (parsed, still untrusted), model, model_version, raw, skipped } or throws.
+ * opts (tests only): { call(provider, prompt, key, model) -> { text, version }, keys: { gemini, groq }, sleep(ms), budgetMs, backoffMs }
+ */
+export async function propose(input, opts = {}) {
   const prompt = input.policy?.version === 2 ? buildPromptV2(input) : buildPrompt(input);
+  const call = opts.call || ((provider, p, k, model) => (provider === 'gemini' ? gemini(p, k, model) : groq(p, k, model)));
+  const keys = opts.keys || { gemini: key('GEMINI_API_KEY', 'gemini.env'), groq: key('GROQ_API_KEY', 'groq.env') };
+  const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const backoffMs = opts.backoffMs ?? 8000, budgetMs = opts.budgetMs ?? 240_000, t0 = Date.now();
+  const chain = opts.chain || MODEL_CHAIN;
+  const run = async (errors) => {
+    for (const [model, provider] of chain) {
+      const k = keys[provider];
+      if (!k) { errors.push(`${model}: no key`); continue; }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (Date.now() - t0 > budgetMs) { errors.push(`${model}: timeout`); break; }
+        try {
+          const { text, version } = await call(provider, prompt, k, model);
+          const proposal = normaliseReasons(JSON.parse(String(text).replace(/^```(json)?|```$/g, '').trim()));
+          return { proposal, model, model_version: version || null, raw: text, skipped: errors };
+        } catch (e) {
+          const retry = attempt === 0 && (e?.status === 503 || (e?.status === 429 && !e.daily));
+          if (retry) { await sleep(backoffMs); continue; }
+          errors.push(`${model}: ${e.message}`); break;
+        }
+      }
+    }
+    return null;
+  };
   const errors = [];
-  const gk = key('GEMINI_API_KEY', 'gemini.env'), qk = key('GROQ_API_KEY', 'groq.env');
-  for (const [model, fn, k] of [['gemini-3-flash-preview', gemini, gk], ['gemini-flash-latest', gemini, gk], ['openai/gpt-oss-120b', groq, qk]]) {
-    if (!k) { errors.push(`${model}: no key`); continue; }
-    try {
-      const raw = await fn(prompt, k, model);
-      const proposal = normaliseReasons(JSON.parse(raw.replace(/^```(json)?|```$/g, '').trim()));
-      return { proposal, model, raw, skipped: errors };
-    } catch (e) { errors.push(`${model}: ${e.message}`); }
+  const first = await run(errors);
+  if (first) return first;
+  // every model failed: one more pass after 20 s, if the time budget allows (per-day quotas are skipped again quickly)
+  if (Date.now() - t0 < budgetMs / 2) {
+    await sleep(20000);
+    const again = [];
+    const second = await run(again);
+    if (second) return { ...second, skipped: [...errors, ...again].slice(-8) };
+    throw new Error(`no model answered: ${errors.join('; ')} | retry: ${again.join('; ')}`);
   }
-  if (!input._retry) { await new Promise((r) => setTimeout(r, 20000)); return propose({ ...input, _retry: true }).catch((e) => { throw new Error(`${errors.join('; ')} | retry: ${e.message}`); }); }
   throw new Error(`no model answered: ${errors.join('; ')}`);
 }
