@@ -2,13 +2,14 @@
 
 **A DeFi treasury agent on Hedera that judges the market but cannot spend past what the owner allowed: anything above a small allowance the network caps needs the owner's co-signature.**
 
-The treasury account's key is a 2-of-2 threshold key: the agent holds one key, the owner holds the other. Every hour the agent reads
+The treasury account's key is a 2-of-2 threshold key: the agent holds one key, the owner holds the other. Every 30 minutes the agent reads
 live SaucerSwap data and market signals, decides whether to rebalance (fully or partly), hold, or wait, names the signals behind the
 decision, checks its own proposal against a written policy in plain code and rehearses the exact swap read-only. Under policy v1
 (the first four swaps) every move was a scheduled transaction the agent signed and the owner co-signed on a phone page. Under
 [policy v2](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent) (in force since trail #39), a buy of up to 2.5 HBAR runs
-on the agent key alone, inside an HBAR allowance that only both keys could grant and that the network caps; larger moves and sells
-still wait for the owner's co-signature, and a move whose network fees exceed 25% of its value is refused. Every decision, including
+on the agent key alone, inside an HBAR allowance that only both keys could grant and that the network caps; larger moves still wait
+for the owner's co-signature, and a move whose network fees exceed 25% of its value is refused. [Policy v3](#policy-v3-the-agent-can-sell-too)
+adds sells of up to 2.5 HBAR to the tier, repaid from a SAUCE allowance, so the agent can act in both directions on its own key. Every decision, including
 each hold and each refusal, goes to an HCS topic, and after a swap the agent checks what the ledger says happened against what it
 said would happen, pausing itself if they differ.
 
@@ -23,6 +24,9 @@ Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from S
 npm ci --ignore-scripts && node scripts/verify-claims.mjs
 ```
 
+Expected: one `PASS` line per claim, ending with `46/46 claims PASS` and exit code 0 (count on 5 Dec 04:25 UTC; it grows by a
+line for each new executed move or owner rejection). Any `FAIL` line says which number did not match, and the exit code is 1.
+
 It reads only the public testnet mirror node and prints PASS or FAIL for each claim with the numbers it recomputed: the treasury's
 key is threshold 2 of 2 (agent + owner); only the agent key posts to the trail and its sequence has no gaps; the policy in this repo
 hashes to the hash published as trail message #1, every decision cites the policy in force, and the switch to policy v2 (#39) is
@@ -33,9 +37,9 @@ executed moves stayed inside R2, R3 and R5; the refused proposals are on the tra
 the agent, paid to the treasury and repaid exactly once from the allowance, and the allowance cap held; with `--risk 1`: the risk
 agent's signal was verified against its key and paid for once. Exit code 1 if any claim fails. A copy of the repo with one planted
 change (the per-move limit cut to 0.5 HBAR in `policy.json`) fails 4 of 30 claims, and `--readme` then refuses to touch this file.
-`--loop <n>` adds "at least n hourly decisions on the trail" and `--identity` adds the on-chain identity check below.
+`--loop <n>` adds "at least n loop decisions on the trail" and `--identity` adds the on-chain identity check below.
 
-Result on 2026-12-04 after the round-4 run, `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 1 --risk 1`: **30/30 claims PASS**. The full
+With every flag (`--loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1`) the full
 output is pinned below, with every timestamp, id and trail message linked to HashScan, so each claim can be checked by a click. If an
 owner rejection is on the trail, the script also checks it: the schedule was deleted by the agent, never executed, never signed by the
 owner, and the rejection is on the trail (`--reject` requires one).
@@ -93,8 +97,7 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   the agent key alone can never move more than the allowance left, whatever the code does. Each transaction id is saved before it
   is sent, and a rerun settles from the ledger, so a crash cannot cause a second swap or a second repayment. The route is
   decided in code, never by the model; sells, larger moves and moves past the allowance go through the co-signed schedule as before.
-  The tier is buy-only: a sell would need a token allowance to the agent, its own router allowance and an unwrap step, and it is
-  not built.
+  Under v2 the tier is buy-only; [policy v3](#policy-v3-the-agent-can-sell-too) adds sells.
 - **A second agent** (`scripts/risk-agent.mjs`, `src/risk.mjs`). The risk agent has its own account, its own ECDSA key and its own HCS
   topic (submit key = its key). Each hour it reads the market itself, scores the regime (calm, trending up or down, volatile,
   stressed, with a 0-100 score from a published formula), signs the signal with its key and posts it. Cosign reads the newest signal,
@@ -160,19 +163,72 @@ guard. The network bounds the worst case to the allowance; a contract could expr
 | Policy change signed by the owner key | `node scripts/verify-claims.mjs` (the policy claim lists each policy and its signature) |
 | R10, R11, R12, R13 with planted failures and positive controls | `node --test test/judgment.test.mjs test/claims-v2.test.mjs test/autonomy-risk.test.mjs` |
 
+## Policy v3: the agent can sell too
+
+Under v2 the agent could only buy on its own key; a sell always waited for the owner. Policy v3 ([`policy-v3.json`](policy-v3.json))
+changes only R2, R11, the autonomy block and one fee field: a sell worth up to 2.5 HBAR runs on the agent key alone, in the same order
+as a buy (the agent fronts the move, the treasury pays only after it has received what it is owed):
+
+1. The agent swaps SAUCE from **its own float** for WHBAR paid to itself (`exactInput` on the SaucerSwap V2 router, agent key only).
+2. The agent pays the treasury exactly the swap's output in native HBAR (a plain transfer, memo `Cosign <id>: proceeds <swap tx>`).
+3. Only after that payment is on the ledger, the agent pays itself back exactly the SAUCE it sold, with an **approved token transfer**
+   from the treasury, which the network allows only up to the SAUCE allowance the treasury granted it with both keys (at most 250).
+
+Why not the router's own sell path: our co-signed sell on 4 Dec used 910,393 gas, and the router's `unwrapWHBAR` step alone took
+765,311 of it (an HTS `approve` inside it: 705,424, read from the
+[call trace](https://hashscan.io/testnet/transaction/1796354312.268528158)). Gas is billed on the limit (195 tinybar per gas on
+5 Dec), so that path, with its 1,000,000 limit, costs about 1.95 HBAR: 78% of a 2.5 HBAR move, and R10 would refuse every sell the tier
+could ever make. Without the unwrap the swap itself used about 118,000 gas, so the autonomous sell gets a 250,000 limit: about 0.49 HBAR,
+20% of a 2.5 HBAR sell. The agent keeps the WHBAR (its own inventory).
+
+What stops the agent key from draining SAUCE: the allowance (granted by both keys, capped by the network), the tier (R2/R11 in the
+guard), the order above (the repayment is never built before the proceeds transfer succeeded on the ledger), and `verify-claims`,
+which checks each autonomous sell (swap paid to the agent, proceeds equal to the swap's output, repayment after the proceeds and equal
+to the SAUCE sold, memos) and that every approved SAUCE debit of the treasury is a sell's repayment. Each transaction id is saved
+before it is sent and every step reads the ledger first, so a crash cannot send a second proceeds payment or a second repayment.
+Switching it on takes the owner's signature: `node src/agent.mjs policy v3` posts the owner-signed hash, `grant-tier-sauce 250` is
+signed by both keys, and `sell-setup` and `float 2.7` prepare the agent's own account (associations, router allowance, a 130 SAUCE
+float). Until then the agent runs v2 and the sell path is inert. Tests: `test/autonomy-sell.test.mjs` (each check with a planted fault).
+
+## Decisions vs the plain band rule, with P&L after fees
+
+Every decision since policy v2, read back from the HCS trail by `node scripts/decisions-table.mjs` (no keys: trail, fees and prices from
+the mirror node and the pool's quoter). "Band rule" is what the plain rule would have done at that moment ("outside 15-25% SAUCE, move
+back toward 20%; inside, hold"); "Override" marks where the agent's answer differed. Regenerate with `node scripts/decisions-table.mjs --readme`.
+
+<!-- decisions-table -->
+Decisions on trail 0.0.11717630 since policy v2, read from the mirror node at 2026-12-05T04:26Z. SAUCE marked at 49.150038 SAUCE per HBAR (pool quote for 1 HBAR now).
+
+**19 decisions**: 16 agree with the band rule, 3 override it (1 executed, 2 refused by the guard). Moves executed: 2. By model: gemini-3-flash-preview 6, openai/gpt-oss-120b 9 (3 overrides), gemini-flash-latest 4.
+
+| Trail # | Time (UTC) | Model | Band rule | Agent | Override | Outcome | Tx | Fees (HBAR) | Move value (HBAR) | P&L now, agent (HBAR) | P&L now, band rule (HBAR) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 43 | 2026-12-04 12:25Z | gemini-3-flash-preview | 2.5 HBAR→SAUCE | 2.5 HBAR→SAUCE (rebalance_partial) | no | executed (autonomous) | [swap](https://hashscan.io/testnet/transaction/0.0.11689387@1796387106.646410582) | 0.350636 | 2.5 | -0.3988 (exit -0.4140) | -0.3988 (exit -0.4140) |
+| 46 | 2026-12-04 12:26Z | gemini-3-flash-preview | hold | hold | no | hold | – | 0 | 0 | 0 | 0 |
+| 48 | 2026-12-04 13:27Z | openai/gpt-oss-120b | hold | 2.269134 HBAR→SAUCE (preemptive) | **yes** | executed (autonomous) | [swap](https://hashscan.io/testnet/transaction/0.0.11689387@1796390839.948786374) | 0.348688 | 2.269134 | -0.3929 (exit -0.4066) | +0.0000 |
+| 54 | 2026-12-04 13:58Z | gemini-3-flash-preview | hold | hold | no | hold | – | 0 | 0 | 0 | 0 |
+| 55 | 2026-12-04 14:27Z | openai/gpt-oss-120b | hold | 1.171441 HBAR→SAUCE (preemptive) | **yes** | refused by guard [R10: fees 37.1%] | – | 0 | 0 | +0.0000 | +0.0000 |
+| 57 | 2026-12-04 15:28Z | openai/gpt-oss-120b | hold | 1.165852 HBAR→SAUCE (preemptive) | **yes** | refused by guard [R10: fees 37.9%] | – | 0 | 0 | +0.0000 | +0.0000 |
+| 59–71 | 2026-12-04 16:28Z – 2026-12-05 03:57Z | gemini-3-flash-preview, openai/gpt-oss-120b, gemini-flash-latest | hold | hold (13×) | no | hold | – | 0 | 0 | 0 | 0 |
+
+**Total, mark-to-market after fees**: agent -0.7918 HBAR (exit value -0.8206; fees 0.699324 over 2 moves) vs band rule only -0.3988 HBAR (exit value -0.4140; fees 0.350636 over 1 move). Difference from the agent's own judgment: -0.3929 HBAR at the marginal rate, -0.4066 HBAR at exit value.
+
+Method: a move's P&L = value now of what the treasury received − what it gave − the network fees that move paid (read from the mirror node: the swap's and the repayment's `charged_tx_fee`). SAUCE is marked at the pool's marginal rate now and, more conservatively, at its exit value (what it would fetch sold now in one swap, pool fee and price impact included). The band-rule column uses the same executed move where the agent agreed, the option the band rule picked at that moment (decision-time quote and fee) where it would have swapped and the agent did not, and 0 where it would have held. Holds move nothing; every cycle also pays one HCS message (≈0.0008 USD) and, for a new risk signal, 0.01 HBAR, whichever rule decides. Limits: this is a thin testnet pool whose price a handful of swaps (ours included) can move, so read the sign and the method, not the size; the counterfactual is evaluated on the path that actually happened and does not re-simulate later decisions.
+<!-- /decisions-table -->
+
 ## The claims, checked: pinned output with HashScan links
 
 <!-- claims:start -->
-Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md`, run 2026-12-04T19:53:39Z against the public testnet mirror node: **47/47 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md --readme`.
+Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md`, run 2026-12-05T04:27:19Z against the public testnet mirror node: **55/55 claims PASS**. Every time, id and trail number below links to HashScan (testnet): a time opens the transaction that reached consensus at that moment. Regenerate with `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonomy 2 --risk 1 --override 1 --x402 1 --x402v2 1 --customer 1 --md --readme`.
 
 1. **PASS** Treasury [0.0.11717257](https://hashscan.io/testnet/account/0.0.11717257) needs 2 of 2 keys: the agent's and the owner's  
    threshold 2 of 2 ECDSA keys; agent key (= account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)) 0273cb6ecc… is one, owner key 02c6f2691b… the other
-2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 63 messages, sequence 1..63 without gaps  
+2. **PASS** Decision trail [0.0.11717630](https://hashscan.io/testnet/topic/0.0.11717630): only the agent key can post; 71 messages, sequence 1..71 without gaps  
    submit key = agent key: true; contiguous: true; every message paid by [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) and parses as a Cosign record: true
 3. **PASS** The policy in this repo (policy.json) is the one the agent published first on the trail  
    sha256(canonical policy.json) = 704bceae6f20336b…; trail [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) = 704bceae6f20336b… (policy, treasury 0.0.11717257, 2of2)
 4. **PASS** Every decision on the trail cites the policy in force; each policy change is signed by the owner key  
-   26 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
+   34 decisions (proposals, refusals, holds); policies: [#1](https://hashscan.io/testnet/transaction/1796324793.059178068) policy.json 704bceae6f20…, [#39](https://hashscan.io/testnet/transaction/1796386872.402185386) policy-v2.json c3bb12e0f28a… owner signature valid: true
 5. **PASS** Schedule [0.0.11717730](https://hashscan.io/testnet/schedule/0.0.11717730) (p-1796325281064): the agent signed at creation; it executed only when the owner's key signed  
    payer = treasury, admin = agent key; agent signature [2026-12-03T19:14:46Z](https://hashscan.io/testnet/transaction/1796325286.919202646), owner signature [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640300), executed [2026-12-03T19:18:04Z](https://hashscan.io/testnet/transaction/1796325484.678640301) (3.3 min waiting for the owner)
 6. **PASS** Swap for p-1796325281064: 1.026182 HBAR -> 53.293513 SAUCE on the SaucerSwap V2 router, paid by and paid to the treasury  
@@ -248,19 +304,35 @@ Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonom
    signal trending-up:52@8 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796412585.147333104) [2026-12-04T19:29:45Z](https://hashscan.io/testnet/transaction/1796412585.147333104); decision [#62](https://hashscan.io/testnet/transaction/1796412586.827475104)
 40. **PASS** Risk signal #9 used by p-1796413953922 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
    signal trending-up:52@9 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796413942.115678489) [2026-12-04T19:52:22Z](https://hashscan.io/testnet/transaction/1796413942.115678489); decision [#63](https://hashscan.io/testnet/transaction/1796413954.644694316)
-41. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
+41. **PASS** Risk signal #10 used by p-1796417666359 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:29@10 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796417596.889796104) [2026-12-04T20:53:16Z](https://hashscan.io/testnet/transaction/1796417596.889796104); decision [#64](https://hashscan.io/testnet/transaction/1796417667.186086104)
+42. **PASS** Risk signal #11 used by p-1796421299379 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:25@11 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796421231.006662104) [2026-12-04T21:53:51Z](https://hashscan.io/testnet/transaction/1796421231.006662104); decision [#65](https://hashscan.io/testnet/transaction/1796421300.216227104)
+43. **PASS** Risk signal #12 used by p-1796424866061 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:27@12 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796424854.220466104) [2026-12-04T22:54:14Z](https://hashscan.io/testnet/transaction/1796424854.220466104); decision [#66](https://hashscan.io/testnet/transaction/1796424866.857084172)
+44. **PASS** Risk signal #13 used by p-1796428480061 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:32@13 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796428471.806102942) [2026-12-04T23:54:31Z](https://hashscan.io/testnet/transaction/1796428471.806102942); decision [#67](https://hashscan.io/testnet/transaction/1796428480.870070104)
+45. **PASS** Risk signal #14 used by p-1796432126122 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:47@14 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796432087.392812104) [2026-12-05T00:54:47Z](https://hashscan.io/testnet/transaction/1796432087.392812104); decision [#68](https://hashscan.io/testnet/transaction/1796432126.872328907)
+46. **PASS** Risk signal #15 used by p-1796435718200 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:38@15 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796435688.039819728) [2026-12-05T01:54:48Z](https://hashscan.io/testnet/transaction/1796435688.039819728); decision [#69](https://hashscan.io/testnet/transaction/1796435719.013023494)
+47. **PASS** Risk signal #16 used by p-1796439360471 was verified and paid for once, with a standard x402 v2 payment (exact, hedera:testnet) settled by the facilitator: its fee payer submitted the transfer, the agent paid exactly the price  
+   signal calm:44@16 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796439331.330643342) [2026-12-05T02:55:31Z](https://hashscan.io/testnet/transaction/1796439331.330643342); decision [#70](https://hashscan.io/testnet/transaction/1796439361.330415104)
+48. **PASS** Risk signal #17 used by p-1796443022224 was verified and paid for once  
+   signal calm:45@17 on [0.0.11728338](https://hashscan.io/testnet/topic/0.0.11728338); payment [0.01 HBAR](https://hashscan.io/testnet/transaction/1796443023.060624447) [2026-12-05T03:57:03Z](https://hashscan.io/testnet/transaction/1796443023.060624447); decision [#71](https://hashscan.io/testnet/transaction/1796443024.860621581)
+49. **PASS** At least 1 risk-agent signal(s) used, verified and paid  
+   17
+50. **PASS** At least 1 risk signal(s) paid with standard x402 v2 (exact, hedera:testnet), settled by an x402 facilitator  
+   8
+51. **PASS** At least 1 risk signal(s) paid with an x402-style payment (nonce-bound memo)  
    9
-42. **PASS** At least 1 risk signal(s) paid with standard x402 v2 (exact, hedera:testnet), settled by an x402 facilitator  
-   1
-43. **PASS** At least 1 risk signal(s) paid with an x402-style payment (nonce-bound memo)  
-   2
-44. **PASS** Deposit [#53](https://hashscan.io/testnet/transaction/1796391722.918520104): 5 HBAR paid into the treasury by a separate (demo) customer account [0.0.11729166](https://hashscan.io/testnet/account/0.0.11729166) with its own key and fee, not by the agent account  
+52. **PASS** Deposit [#53](https://hashscan.io/testnet/transaction/1796391722.918520104): 5 HBAR paid into the treasury by a separate (demo) customer account [0.0.11729166](https://hashscan.io/testnet/account/0.0.11729166) with its own key and fee, not by the agent account  
    [CryptoTransfer](https://hashscan.io/testnet/transaction/1796391720.158427104) [2026-12-04T13:42:00Z](https://hashscan.io/testnet/transaction/1796391720.158427104) SUCCESS, sent and paid by 0.0.11729166; customer key 02a7c484ff… (agent 0273cb6ecc…, owner 02c6f2691b…)
-45. **PASS** At least 1 deposit(s) paid by a separate (demo) customer account  
+53. **PASS** At least 1 deposit(s) paid by a separate (demo) customer account  
    1: [#53](https://hashscan.io/testnet/transaction/1796391722.918520104)
-46. **PASS** The agent runs on a schedule: at least 6 hourly-loop decisions on the trail  
-   17 loop decisions (14 holds) over 15.5 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#63](https://hashscan.io/testnet/transaction/1796413954.644694316) [2026-12-04T19:52:34Z](https://hashscan.io/testnet/transaction/1796413954.644694316)
-47. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
+54. **PASS** The agent runs on a schedule: at least 6 loop decisions on the trail  
+   25 loop decisions (22 holds) over 23.6 h, [#22](https://hashscan.io/testnet/transaction/1796358143.456979906) [2026-12-04T04:22:23Z](https://hashscan.io/testnet/transaction/1796358143.456979906) to [#71](https://hashscan.io/testnet/transaction/1796443024.860621581) [2026-12-05T03:57:04Z](https://hashscan.io/testnet/transaction/1796443024.860621581)
+55. **PASS** The agent has an on-chain identity: HCS-14 UAID in an HCS-11 profile (HCS-1) on account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387)  
    PASS  account [0.0.11689387](https://hashscan.io/testnet/account/0.0.11689387) memo points to an HCS-11 profile: "hcs-11:hcs://1/[0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203)"  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203): no admin key (immutable), submit key set (HCS-1)  
    PASS  profile topic [0.0.11723203](https://hashscan.io/testnet/topic/0.0.11723203) submit key = the agent account's key  
@@ -321,9 +393,10 @@ the contract result, the recheck found 0.000% deviation and lifted the pause (#7
 gets its numbers from code (see step 2 below): the model had priced a sell at the marginal rate of a 1 HBAR buy, which ignores the
 second 0.30% pool fee and price impact. The guard caught it both times; nothing was scheduled.
 
-## It runs on its own: one decision an hour
+## It runs on its own: a decision every 30 minutes
 
-`scripts/loop.mjs` runs one decision cycle; a systemd user timer (`ops/cosign-loop.timer`) starts it every 60 minutes.
+`scripts/loop.mjs` runs one decision cycle; a systemd user timer (`ops/cosign-loop.timer`) starts it every 30 minutes, the same as
+R5's cooldown, so a move is possible every cycle (it ran hourly until 5 Dec).
 
 1. Read the operator balance and any proposal still waiting for the owner.
 2. If nothing blocks it: live quotes and treasury balances, then options in code, then the model picks one option or holds, then the
@@ -336,7 +409,7 @@ second 0.30% pool fee and price impact. The guard caught it both times; nothing 
 
 Caps, in code (`src/loop.mjs`, 10 tests in `test/loop.test.mjs`): at most 2 schedules in 24 hours (past the cap a passing proposal is
 posted with `scheduled: false` and the reason); no schedule while the operator account holds under 3 HBAR (a ScheduleCreate costs
-it about 2 HBAR); nothing sent below 0.5 HBAR; at most 36 trail posts in 24 hours; no cycle while the agent is paused or a proposal is
+it about 2 HBAR); nothing sent below 0.5 HBAR; at most 72 trail posts in 24 hours; no cycle while the agent is paused or a proposal is
 waiting for the owner; one cycle at a time (lock file) and 10 minutes at most. Each cycle writes one log line:
 
 ```
@@ -376,7 +449,7 @@ keys in alphabetical order, the Bitcoin Base58 alphabet.
 ```mermaid
 flowchart TD
   A["Live data, read-only<br/>SaucerSwap QuoterV2 via mirror contracts/call,<br/>pool state, HBAR/USD, treasury balances"] --> B["Options, in code<br/>candidate sizes toward the target,<br/>a live quote for each exact amount,<br/>pre-checked against the policy"]
-  B --> C["Model (Gemini, Groq fallback)<br/>picks one option or holds,<br/>writes the reasons (strict JSON)"]
+  B --> C["Model (Gemini chain, Groq last)<br/>picks one option or holds,<br/>writes the reasons (strict JSON)"]
   C --> D{"Policy guard, plain code<br/>R1-R9 + schema<br/>against a fresh quote"}
   D -- refused --> T[("HCS trail topic")]
   D -- pass --> E["Dress rehearsal<br/>the exact swap simulated<br/>from the treasury, read-only"]
@@ -414,8 +487,11 @@ the gas price for contract calls. Testnet price candles are often junk, so 7-day
 2. **The model decides** (`src/brain.mjs`). Prompt: the policy rules and hash, the treasury, the target, the last 24 h of moves,
    the market numbers and the options. It must answer with strict JSON
    `{action, from, to, amount, reasons[1-3], policy_rules_cited[], expected_out, max_slippage, policy_hash}`: either hold, or
-   one option copied exactly, with reasons a business owner can read. Models: `gemini-3-flash-preview`, then `gemini-flash-latest`,
-   then Groq `openai/gpt-oss-120b`; temperature 0.2, JSON mode. A hold is a decision too, and it is posted to the trail.
+   one option copied exactly, with reasons a business owner can read. Models, in order: `gemini-3.5-flash`, `gemini-flash-latest`
+   (the record names the version that answered, e.g. `gemini-3.8-flash`), `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, then Groq
+   `openai/gpt-oss-120b`; temperature 0.2, JSON mode. A per-minute 429 or a 503 gets one retry after 8 s; a per-day quota is skipped at
+   once (the free tier allows about 20 calls a day per model). Every model skipped is on the trail (`fallback`), so a decision by a
+   fallback model is visible as one. A hold is a decision too, and it is posted to the trail.
 3. **The guard checks it** (`src/policy.mjs`), with a fresh live quote for the proposed amount. Numbers come from `policy.json` (policy v1; `policy-v2.json`
    raises R2 and R3 to 12 and 15 HBAR, caps a move on the agent key at 2.5 HBAR and adds R10-R13, [above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)):
 
@@ -465,16 +541,19 @@ Node 22+. Nothing below sends a transaction unless `COSIGN_LIVE=1`.
 
 ```bash
 npm ci --ignore-scripts
-npm test                                    # 148 tests: guard (v1 and v2), options, judgment and overrides, fees, autonomy tier, risk agent, loop caps, identity, key decoding, scheduler, owner reject, claim checks, reconciliation, server
+npm test                                    # 212 tests: guard (v1, v2, v3), options, judgment and overrides, fees, autonomy tier (buys and sells), model chain, decision table, risk agent, loop caps, identity, key decoding, scheduler, owner reject, claim checks, reconciliation, server
 node src/agent.mjs signals                  # read-only: the signals the next v2 decision will see
 node scripts/verify-claims.mjs              # read-only: every claim above checked against the mirror node (no keys); --md prints it with HashScan links
 node src/agent.mjs propose                  # dry: live market + options + model + guard + rehearsal; the schedule is built and signed offline
-node scripts/loop.mjs                       # dry: one hourly cycle (log and state under <loop dir>/dry/); nothing sent
+node scripts/loop.mjs                       # dry: one loop cycle (log and state under <loop dir>/dry/); nothing sent
+node scripts/decisions-table.mjs            # read-only: every v2+ decision vs the band rule, fees, P&L after fees (markdown)
 node scripts/identity.mjs                   # dry: the HCS-11 profile, the UAID and the HCS-1 chunks; nothing sent
 node server.mjs                             # owner page on http://localhost:8891 (approve/reject refuse unless COSIGN_LIVE=1)
 
 COSIGN_LIVE=1 node src/agent.mjs setup      # testnet: 2-of-2 treasury + HCS topic + policy hash (or --treasury=<id> to reuse one)
-COSIGN_LIVE=1 node src/agent.mjs allow 100  # both keys: capped SAUCE allowance to the router (needed for sells)
+COSIGN_LIVE=1 node src/agent.mjs allow 100  # both keys: capped SAUCE allowance to the router (needed for co-signed sells)
+COSIGN_LIVE=1 node src/agent.mjs policy v3  # owner key signs the v3 hash (autonomous sells); then grant-tier-sauce 250 (both keys),
+                                            # sell-setup and float 2.7 (the agent's own account): see "Policy v3" above
 COSIGN_LIVE=1 node src/agent.mjs propose    # proposal on the trail, swap scheduled and signed by the agent
 COSIGN_LIVE=1 node server.mjs               # owner approves on the page -> ScheduleSign -> swap -> reconciliation
 COSIGN_LIVE=1 node scripts/identity.mjs     # publish the agent's HCS-11 profile + UAID, point the account memo at it (resume-safe)
@@ -495,7 +574,7 @@ Hedera "Smartest DeFi Agent", qualification requirements (quoted from the live p
 |---|---|
 | "An AI agent that decides on and executes at least one DeFi action on Hedera testnet or mainnet, such as a trade, order, deposit, repayment or vote." | One model-chosen buy executed on the agent key alone inside the network-capped allowance (policy v2): [swap 4 Dec](https://hashscan.io/testnet/transaction/1796387115.432427853), [repayment from the allowance](https://hashscan.io/testnet/transaction/1796387128.196767268). Four model-chosen swaps executed on SaucerSwap V2 after the owner's co-sign (policy v1): [buy 3 Dec](https://hashscan.io/testnet/transaction/1796325484.678640301), [sell 4 Dec](https://hashscan.io/testnet/transaction/1796354312.268528158), [buy 4 Dec](https://hashscan.io/testnet/transaction/1796356262.178439105), [buy 4 Dec, after the rejection run](https://hashscan.io/testnet/transaction/1796383758.240588902); one more proposal [rejected by the owner and deleted](https://hashscan.io/testnet/schedule/0.0.11727769); `node scripts/verify-claims.mjs` |
 | "Public GitHub repo with a README covering setup, architecture and how the agent makes its decisions." | This file: [Setup](#setup), [Architecture](#architecture), [How the agent decides](#how-the-agent-decides) |
-| "Demo video of five minutes or less showing the agent making a decision and acting on it." | [https://youtu.be/JcaQuOfuVTY](https://youtu.be/JcaQuOfuVTY) (2:41, normal speed): it opens with the agent buying on its own key and the signals it named, then the owner co-signing on a phone; then the autonomous buy and its repayment, the fee rule R10, the risk agent, a co-signed sell from proposal to reconciliation, a guard refusal, the owner rejecting a proposal (schedule deleted, never executed), the trail, the hourly loop and the one-command check |
+| "Demo video of five minutes or less showing the agent making a decision and acting on it." | [https://youtu.be/3kCS2fTwHsg](https://youtu.be/3kCS2fTwHsg) (3:21, normal speed): it opens on the override (the agent buying on its own key against the band rule), then shows the first paid agent-to-agent exchange, the customer deposit, the live page, the owner co-signing on a phone, a guard refusal, the owner rejecting a proposal (schedule deleted, never executed), the trail and the one-command check |
 
 Extra points:
 
@@ -516,6 +595,11 @@ once signed."
 - **Does the model really decide anything?** It decides whether to act, which of the priced options to take and why, or to hold. It
   does not invent prices: on 3 Dec it did, and was wrong by 0.6%, and the guard refused it (trail #10, #11). The options and the
   refusals are in each proposal record and on the trail.
+- **Is it smarter than the band rule?** Not yet measurably, and the [decision table](#decisions-vs-the-plain-band-rule-with-pl-after-fees)
+  says so: of the decisions since policy v2, most agree with the band rule; one override executed (a pre-emptive buy on a +11.9% trend)
+  and is behind the band rule after fees, mostly its 0.35 HBAR of gas; two more overrides were refused by the fee rule before anything
+  moved. What the record shows is judgment that is bounded and auditable: every departure from the rule is named, priced, checked by
+  code and capped by the network, and the table recomputes its cost from the ledger.
 - **Can a prompt-injected model drain the treasury?** No. The model holds no key and only fills a JSON schema the guard checks field
   by field. Under policy v1 a proposal that passed the guard can only be scheduled; the network runs it only with the owner's key,
   because the key is on the treasury account (claim 1 of `verify-claims`). `scheduleBuy` also stops if a schedule ever executes on
@@ -549,9 +633,10 @@ once signed."
 - The paid signal now settles through a third-party x402 facilitator (blocky402, testnet), so it depends on that service being up; if it
   is not, the decision reads the same signal from the risk topic and pays nothing over HTTP. The earlier x402-style flow (a plain Hedera
   transfer Cosign submitted itself, verified by the server on the mirror node) stays in `src/x402.mjs`. The signal is also published on the risk agent's HCS topic (that is what
-  makes it auditable), so the paywall sells timely delivery over HTTP, not secrecy. The autonomy tier is buy-only. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
+  makes it auditable), so the paywall sells timely delivery over HTTP, not secrecy. Autonomous sells (policy v3) need the agent to hold
+  its own SAUCE float, and each one leaves the agent holding WHBAR it paid for in HBAR. Hedera Agent Kit is not used: the agent talks to the network through the Hiero
   JS SDK and the mirror node directly.
-- The hourly loop proposes; it does not co-sign. If the owner is away, proposals expire after 30 minutes and the agent holds.
+- The loop proposes; it does not co-sign. If the owner is away, proposals expire after 30 minutes and the agent holds.
 - The HCS trail is append-only, so it keeps the early mistakes (the false 0 reading and its pause) next to their corrections.
 
 ## License

@@ -2,7 +2,7 @@
 // Check Cosign's claims against the ledger. Read-only: public Hedera testnet mirror node, no keys, no account, nothing sent.
 //   node scripts/verify-claims.mjs                       core claims (treasury key, trail, schedules, swaps, reconciliation, refusals, limits,
 //                                                        and any owner rejection on the trail)
-//   node scripts/verify-claims.mjs --loop 6 --identity   also: at least 6 hourly-loop decisions on the trail, and the agent's HCS-14 identity
+//   node scripts/verify-claims.mjs --loop 6 --identity   also: at least 6 loop decisions on the trail, and the agent's HCS-14 identity
 //   --reject                                             also: at least one owner rejection on the trail (fails if there is none)
 //   --autonomy N / --override N / --risk N               policy v2: at least N autonomous moves (each checked on the ledger, and the
 //                                                        allowance cap held on every approved debit), N overrides of the band rule,
@@ -350,13 +350,13 @@ for (const d of custDeps) {
 }
 if (CUST_MIN != null) claim(custOk >= CUST_MIN, `At least ${CUST_MIN} deposit(s) paid by a separate (demo) customer account`, `${custOk}${custDeps.length ? `: ${custDeps.map((d) => S(d.seq)).join(', ')}` : ''}`);
 
-// 8 the hourly loop (optional: --loop N)
+// 8 the decision loop (optional: --loop N)
 const holds = msgs.filter((m) => m.body?.by === 'loop' && ['hold', 'proposal', 'refused'].includes(m.body?.type));
 if (LOOP_MIN != null) {
   const span = holds.length > 1 ? ((Number(holds.at(-1).ts) - Number(holds[0].ts)) / 3600).toFixed(1) : '0';
-  claim(holds.length >= LOOP_MIN, `The agent runs on a schedule: at least ${LOOP_MIN} hourly-loop decisions on the trail`,
+  claim(holds.length >= LOOP_MIN, `The agent runs on a schedule: at least ${LOOP_MIN} loop decisions on the trail`,
     `${holds.length} loop decisions (${holds.filter((m) => m.body.type === 'hold').length} holds) over ${span} h, ${holds[0] ? S(holds[0].seq) : '#-'} ${holds[0] ? T(holds[0].ts) : ''} to ${holds.at(-1) ? S(holds.at(-1).seq) : '#-'} ${holds.at(-1) ? T(holds.at(-1).ts) : ''}`);
-} else note(`INFO  hourly-loop decisions on the trail so far: ${holds.length} (check with --loop N)`, `Hourly-loop decisions on the trail so far: ${holds.length} (checked with \`--loop N\`).`);
+} else note(`INFO  loop decisions on the trail so far: ${holds.length} (check with --loop N)`, `Loop decisions on the trail so far: ${holds.length} (checked with \`--loop N\`).`);
 
 // 9 identity (optional: --identity)
 if (args.includes('--identity')) {

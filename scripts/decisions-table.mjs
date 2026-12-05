@@ -2,7 +2,7 @@
 // Decision table since policy v2: band rule vs agent, overrides, executed transactions, fees and mark-to-market P&L after fees.
 // Read-only, no keys: the HCS trail and fees from the mirror node, prices from the SaucerSwap V2 quoter; local decision records
 // (data/proposals) only add the band rule's own option where it would have swapped and the agent did not.
-//   node scripts/decisions-table.mjs [topic] [--md out.md] [--json out.json] [--since-seq N]
+//   node scripts/decisions-table.mjs [topic] [--md out.md] [--json out.json] [--since-seq N] [--readme]   (--readme: rewrite the table in README.md)
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
 import fs from 'node:fs';
@@ -81,5 +81,12 @@ const res = pnl(rows, { sauce_per_hbar_now, fees, exit, bandMoves });
 const now_iso = new Date().toISOString().slice(0, 16) + 'Z';
 const md = toMarkdown(res, { topic, now_iso, sauce_per_hbar_now });
 if (opt('--md')) fs.writeFileSync(opt('--md'), md + '\n');
+if (args.includes('--readme')) {
+  // replace the block between the two markers in README.md (refuses if either marker is missing or out of order)
+  const f = new URL('../README.md', import.meta.url); const r = fs.readFileSync(f, 'utf8');
+  const A = '<!-- decisions-table -->', B = '<!-- /decisions-table -->'; const i = r.indexOf(A), j = r.indexOf(B);
+  if (i < 0 || j < i) { console.error('README.md has no decisions-table markers: not changed'); process.exit(1); }
+  fs.writeFileSync(f, r.slice(0, i + A.length) + '\n' + md + '\n' + r.slice(j));
+}
 if (opt('--json')) fs.writeFileSync(opt('--json'), JSON.stringify({ topic, at: now_iso, sauce_per_hbar_now, counts: counts(rows), agent: res.agent, band: res.band, rows: res.rows }, null, 2));
 console.log(md);
