@@ -21,8 +21,9 @@ export function buyGasLimit(estimate, fees) {
 export function moveFeeHbar({ route, direction, fees, inputs }) {
   const g = inputs?.gas_price_tinybar, usd = inputs?.hbar_usd;
   if (!(g > 0 && g < 100_000) || !(usd > 0) || !fees) return { fee_hbar: null, why: 'no gas price or exchange rate' };
-  const autoSell = route === 'autonomous' && direction === 'sell';
-  if (autoSell && !(fees.sell_auto_gas_limit > 0)) return { fee_hbar: null, why: 'no gas limit for an autonomous sell in this policy' };
+  // policy v3 prices an autonomous sell on its own gas limit (no unwrap) plus the proceeds transfer; v2 has no such field and keeps its
+  // old arithmetic (the co-sign sell gas limit), so its option list is unchanged
+  const autoSell = route === 'autonomous' && direction === 'sell' && fees.sell_auto_gas_limit > 0;
   const gas = direction === 'buy' ? (inputs.buy_gas_limit || fees.buy_gas_limit_max) : autoSell ? fees.sell_auto_gas_limit : fees.sell_gas_limit;
   const parts = { swap_gas: (gas * g) / 1e8 };
   if (route === 'cosign') { parts.schedule_create = fees.schedule_create_usd / usd; parts.schedule_sign = fees.schedule_sign_usd / usd; }

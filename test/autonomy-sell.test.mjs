@@ -127,8 +127,10 @@ test('fee: an autonomous sell is billed on 250k gas plus two transfers; the co-s
   const c = moveFeeHbar({ route: 'cosign', direction: 'sell', fees: v3.fees, inputs: FI });
   assert.equal(c.gas_limit, 1_000_000);
   assert.ok(c.fee_hbar > 3.9);
-  // policy v2 has no autonomous-sell gas limit: fee unknown, so R10 refuses (fail closed)
-  assert.equal(moveFeeHbar({ route: 'autonomous', direction: 'sell', fees: v2.fees, inputs: FI }).fee_hbar, null);
+  // policy v2 has no autonomous-sell gas limit: its arithmetic is unchanged (the co-sign sell gas limit), so the v2 option list is too
+  const old = moveFeeHbar({ route: 'autonomous', direction: 'sell', fees: v2.fees, inputs: FI });
+  assert.equal(old.gas_limit, 1_000_000);
+  assert.equal(old.parts.proceeds_transfer, undefined);
 });
 
 const RATE = 49, T = { hbar: 20, sauce: 400 }; // 400 SAUCE = 8.16 HBAR: 29% SAUCE, above the band
@@ -212,4 +214,69 @@ test('verify-claims, SAUCE allowance: the cap and every approved debit are accou
   assert.equal(checkSauceAllowanceUse({ debits: [d, { ...d, transaction_id: 'X' }], allowance, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
   assert.equal(checkSauceAllowanceUse({ debits: [d], allowance: { ...allowance, amount_granted: 251_000_000, amount: 130_500_000 }, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
   assert.equal(checkSauceAllowanceUse({ debits: [d], allowance: null, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
+});
+
+import { sendOnceCore, proceedsThenRepay, sdkTxId } from '../src/autonomy.mjs';
+const harness = (o = {}) => {
+  const log = [];
+  const deps = {
+    settle: async (id) => { log.push(`settle ${id}`); return (o.settle || (() => ({ state: 'done', result: 'SUCCESS' })))(id); },
+    find: async () => { log.push('find'); return o.found || []; },
+    build: async () => { log.push('build'); return { transactionId: { toString: () => 'NEW' } }; },
+    send: async () => { log.push('send'); if (o.sendFails) throw new Error('timeout'); },
+    persist: () => log.push('save'),
+  };
+  return { log, deps };
+};
+test('sendOnce: a fresh step builds, saves the id BEFORE sending, then sends once', async () => {
+  const A = {}; const { log, deps } = harness();
+  assert.equal(await sendOnceCore(A, 'proceeds', deps), 'ok');
+  assert.deepEqual(log, ['find', 'build', 'save', 'send', 'save']);
+  assert.equal(A.proceeds_tx, 'NEW'); assert.equal(A.proceeds_ok, true);
+  assert.equal(await sendOnceCore(A, 'proceeds', deps), 'ok'); // already ok: nothing more
+  assert.equal(log.filter((x) => x === 'send').length, 1);
+});
+test('sendOnce: a saved id that succeeded on the ledger is not re-sent; one found by memo is not re-sent and keeps the SDK id form', async () => {
+  const A = { reimburse_tx: '0.0.1@1.2' }; const h = harness();
+  assert.equal(await sendOnceCore(A, 'reimburse', h.deps), 'ok');
+  assert.ok(!h.log.includes('send'));
+  const B = {}; const h2 = harness({ found: [{ transaction_id: '0.0.1001-1796400000-123456789' }] });
+  assert.equal(await sendOnceCore(B, 'reimburse', h2.deps), 'ok');
+  assert.ok(!h2.log.includes('send'));
+  assert.equal(B.reimburse_tx, '0.0.1001@1796400000.123456789');
+  assert.equal(sdkTxId('0.0.5-1-2'), '0.0.5@1.2');
+});
+test('sendOnce: unknown on the ledger throws and sends nothing; a saved id reported absent is NOT rebuilt (positive control: no saved id -> built)', async () => {
+  const h = harness({ settle: () => ({ state: 'unknown' }) });
+  await assert.rejects(sendOnceCore({ proceeds_tx: 'X' }, 'proceeds', h.deps), /cannot tell yet/);
+  assert.ok(!h.log.includes('send'));
+  const A = { reimburse_tx: 'OLD' }; const h2 = harness({ settle: () => ({ state: 'absent' }) });
+  assert.match(await sendOnceCore(A, 'reimburse', h2.deps), /^failed:saved transaction not on the ledger/);
+  assert.ok(!h2.log.includes('build') && !h2.log.includes('send'));
+  const h3 = harness({ settle: () => ({ state: 'absent' }) });
+  assert.equal(await sendOnceCore({}, 'reimburse', h3.deps), 'ok');
+  assert.ok(h3.log.includes('send'));
+});
+test('sendOnce: a send that fails and is not on the ledger is marked failed and never retried', async () => {
+  const A = {}; const h = harness({ sendFails: true, settle: () => ({ state: 'done', result: 'INSUFFICIENT_TOKEN_BALANCE' }) });
+  assert.equal(await sendOnceCore(A, 'reimburse', h.deps), 'failed:INSUFFICIENT_TOKEN_BALANCE');
+  assert.equal(await sendOnceCore(A, 'reimburse', h.deps), 'failed:INSUFFICIENT_TOKEN_BALANCE');
+  assert.equal(h.log.filter((x) => x === 'send').length, 1);
+});
+test('order: the SAUCE repayment runs only after the proceeds step returned ok (positive control: it runs when proceeds succeed)', async () => {
+  let repaid = 0;
+  const r1 = await proceedsThenRepay(async () => 'failed:never reached consensus', async () => { repaid++; return 'ok'; });
+  assert.deepEqual(r1, { pr: 'failed:never reached consensus', rp: null }); assert.equal(repaid, 0);
+  await assert.rejects(proceedsThenRepay(async () => { throw new Error('unknown'); }, async () => { repaid++; return 'ok'; }));
+  assert.equal(repaid, 0);
+  const r2 = await proceedsThenRepay(async () => 'ok', async () => { repaid++; return 'ok'; });
+  assert.deepEqual(r2, { pr: 'ok', rp: 'ok' }); assert.equal(repaid, 1);
+});
+test('ledger filters check amounts: proceeds must equal the swap output, the repayment the SAUCE sold', () => {
+  const p = { name: 'CRYPTOTRANSFER', result: 'SUCCESS', memo_base64: memo64('Cosign p-9: proceeds S'), transfers: [{ account: AGENT, amount: -1 }, { account: TREASURY, amount: 1 }] };
+  assert.equal(proceedsIn([p], { id: 'p-9', treasury: TREASURY, agent: AGENT, tinybar: '240000000' }).length, 0);
+  assert.equal(proceedsIn([p], { id: 'p-9', treasury: TREASURY, agent: AGENT, tinybar: '1' }).length, 1);
+  const r = { name: 'CRYPTOTRANSFER', result: 'SUCCESS', memo_base64: memo64('Cosign p-9: repay S'), token_transfers: [{ token_id: IDS.sauce, account: TREASURY, amount: -5, is_approval: true }] };
+  assert.equal(sauceRepaymentsIn([r], { id: 'p-9', treasury: TREASURY, raw: '120500000' }).length, 0);
+  assert.equal(sauceRepaymentsIn([r], { id: 'p-9', treasury: TREASURY, raw: '5' }).length, 1);
 });

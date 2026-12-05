@@ -64,7 +64,7 @@ export async function planOptionsV2(ctx) {
     seen.add(amount);
     const q = await quoteFn(from, to, amount);
     if (!(q && q.out > 0)) continue;
-    const hbar_value = buy ? amount : q.out;
+    const hbar_value = buy ? amount : policy.autonomy?.directions?.includes('SAUCE->HBAR') ? Math.max(q.out, amount / rate) : q.out;
     const h2 = buy ? hbar - amount : hbar + amount / rate, s2 = buy ? sauce + amount * rate : sauce - amount;
     const draft = { action: 'swap', from, to, amount, reasons: ['pre-check'], policy_rules_cited: ['R9'], expected_out: q.out, max_slippage: 0.01, policy_hash,
       decision: kind, signals_used: ['band'], option_id: id };

@@ -78,7 +78,7 @@ Rollback (revoke): `COSIGN_LIVE=1 node src/agent.mjs grant-tier-sauce 0`.
 ```bash
 D=$(mktemp -d -p ~/agent/tmp) && cp data/state.json data/risk.json $D/
 COSIGN_DATA_DIR=$D COSIGN_MODEL=offline COSIGN_REHEARSE_TREASURY=20,400 node src/agent.mjs propose
-# expect: options "sell-100 ... autonomous ... pass" (and sell-tier), band rule sell-100, "simulation autonomous {"ok":true ...}",
+# expect: options "sell-tier ... autonomous ... pass" (sell-100 is worth over 2.5 HBAR at mid: co-sign route, refused R10), band rule sell-tier, "simulation autonomous {"ok":true ...}",
 # "dry: autonomous sell (agent float -> WHBAR) + HBAR proceeds to the treasury + approved SAUCE repayment built offline"
 ```
 Before steps 3-5 the same command shows `simulated swap failed` and `refused_by_guard ... SIM` (the positive control: no float, no sell).

@@ -166,19 +166,62 @@ export async function readAgentFloat({ agent }) {
 
 export const proceedsMemo = (id, swapTx) => `Cosign ${id}: proceeds ${swapTx}`.slice(0, 100);
 /** Successful proceeds payments of sell <id>: agent -> treasury HBAR transfers whose memo names the move (pure filter). */
-export function proceedsIn(txs, { id, treasury, agent }) {
+export function proceedsIn(txs, { id, treasury, agent, tinybar }) {
   const pre = `Cosign ${id}: proceeds`;
   return (txs || []).filter((t) => t.name === 'CRYPTOTRANSFER' && t.result === 'SUCCESS'
     && Buffer.from(String(t.memo_base64 || ''), 'base64').toString('utf8').startsWith(pre)
-    && (t.transfers || []).some((x) => x.account === treasury && x.amount > 0)
+    && (t.transfers || []).some((x) => x.account === treasury && x.amount > 0 && (tinybar == null || BigInt(x.amount) === BigInt(tinybar)))
     && (t.transfers || []).some((x) => x.account === agent && x.amount < 0));
 }
 /** Successful SAUCE repayments of sell <id>: approved token debits of the treasury whose memo names the move (pure filter). */
-export function sauceRepaymentsIn(txs, { id, treasury }) {
+export function sauceRepaymentsIn(txs, { id, treasury, raw }) {
   const pre = `Cosign ${id}: repay`;
   return (txs || []).filter((t) => t.name === 'CRYPTOTRANSFER' && t.result === 'SUCCESS'
     && Buffer.from(String(t.memo_base64 || ''), 'base64').toString('utf8').startsWith(pre)
-    && (t.token_transfers || []).some((x) => x.token_id === IDS.sauce && x.account === treasury && Number(x.amount) < 0 && x.is_approval === true));
+    && (t.token_transfers || []).some((x) => x.token_id === IDS.sauce && x.account === treasury && Number(x.amount) < 0 && x.is_approval === true
+      && (raw == null || BigInt(x.amount) === -BigInt(raw))));
+}
+
+/** A sell's two payments in their only allowed order: the repayment step runs only when the proceeds step returned 'ok'. */
+export async function proceedsThenRepay(proceedsStep, repayStep) {
+  const pr = await proceedsStep();
+  if (pr !== 'ok') return { pr, rp: null };
+  return { pr, rp: await repayStep() };
+}
+
+/** Mirror transaction id ("0.0.x-sec-nanos") -> SDK form ("0.0.x@sec.nanos"), the form the trail and verify-claims use. */
+export const sdkTxId = (mirrorId) => { const m = /^(0\.0\.\d+)-(\d+)-(\d+)$/.exec(String(mirrorId)); return m ? `${m[1]}@${m[2]}.${m[3]}` : String(mirrorId); };
+
+/**
+ * Send one step of an autonomous move at most once (pure control flow; the ledger, the send and the save are injected so tests can plant
+ * every case). Order: the saved id is read on the ledger first; then the ledger is searched for a matching transfer; only if neither shows
+ * one, a new transaction is built, its id saved, and sent. A saved id the ledger reports absent is NOT rebuilt (a lagging mirror must not
+ * cause a second payment): the step is marked failed and the operator decides. Returns 'ok' | 'failed:<why>'; throws while unknown.
+ * @param A the move's record (mutated: <key>_tx, <key>_ok, <key>_failed); deps { settle(id), find(), build(), send(tx), persist() }
+ */
+export async function sendOnceCore(A, key, { settle, find, build, send, persist }) {
+  if (A[`${key}_ok`]) return 'ok';
+  let savedAbsent = false;
+  if (A[`${key}_tx`]) {
+    const r = await settle(A[`${key}_tx`]);
+    if (r.state === 'unknown') throw new Error(`the ledger cannot tell yet whether ${key} ${A[`${key}_tx`]} ran; try again in a few minutes`);
+    if (r.state === 'done' && r.result === 'SUCCESS') { A[`${key}_ok`] = true; persist(); return 'ok'; }
+    if (r.state === 'absent' && !A[`${key}_failed`]) savedAbsent = true;
+  }
+  const found = await find(); // throws if the ledger cannot be read: nothing is sent then
+  if (found.length) { A[`${key}_ok`] = true; A[`${key}_tx`] = sdkTxId(found[0].transaction_id); persist(); return 'ok'; }
+  if (savedAbsent) { A[`${key}_failed`] = 'saved transaction not on the ledger: not re-sent, operator decides'; persist(); }
+  if (A[`${key}_failed`]) return `failed:${A[`${key}_failed`]}`;
+  const tx = await build();
+  A[`${key}_tx`] = tx.transactionId.toString(); persist();
+  try { await send(tx); A[`${key}_ok`] = true; persist(); return 'ok'; }
+  catch (e) {
+    const r = await settle(A[`${key}_tx`]);
+    if (r.state === 'done' && r.result === 'SUCCESS') { A[`${key}_ok`] = true; persist(); return 'ok'; }
+    if (r.state === 'unknown') throw new Error(`${key} ${A[`${key}_tx`]} sent, outcome not on the ledger yet (${String(e.message).slice(0, 80)})`);
+    A[`${key}_failed`] = r.state === 'absent' ? 'never reached consensus' : r.result; persist();
+    return `failed:${A[`${key}_failed`]}`;
+  }
 }
 /** Scan the treasury's transfers since `sinceTs` with a pure filter. Throws if the mirror cannot be read (callers then send nothing). */
 export async function scanTreasury({ treasury, sinceTs, filter }) {

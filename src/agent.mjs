@@ -39,7 +39,7 @@ import { planOptionsV2, differsFromBand, overrideBody } from './judgment.mjs';
 import { buyGasLimit } from './fees.mjs';
 import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant, estimateAutonomousGas, settleTx, findRepayments, repayMemo,
   buildAutonomousSell, buildProceedsPayment, buildSauceReimburse, buildSauceAllowanceGrant, buildAgentSellSetup, readSauceAllowance, readAgentFloat,
-  proceedsMemo, proceedsIn, sauceRepaymentsIn, scanTreasury } from './autonomy.mjs';
+  proceedsMemo, proceedsIn, sauceRepaymentsIn, scanTreasury, sendOnceCore, proceedsThenRepay } from './autonomy.mjs';
 import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR, RISK_VALID_MIN } from './risk.mjs';
 import { fetchSignalX402, checkSignalMsg, buildX402Transfer } from './x402.mjs';
 import { fetchSignalX402v2, cosignHederaSigner, checkSettledV2, mirrorIdV2 } from './x402v2.mjs';
@@ -311,11 +311,13 @@ async function doProposeV2(client, opts = {}) {
   let q = { out: 0, hbar_value_of_in: 0, out_raw: '0' };
   const pairs = [['HBAR', 'SAUCE'], ['SAUCE', 'HBAR']];
   const okShape = proposal && proposal.action === 'swap' && pairs.some(([a, b]) => proposal.from === a && proposal.to === b) && typeof proposal.amount === 'number' && proposal.amount > 0 && proposal.amount <= 100000;
-  if (okShape) { const l = await quote(proposal.from, proposal.to, proposal.amount); q = { out: l.out, hbar_value_of_in: proposal.from === 'HBAR' ? proposal.amount : l.out, out_raw: l.out_raw.toString() }; }
+  // policy v3 (autonomous sells): a sell is valued at the larger of its quoted output and the SAUCE given at the marginal rate
+  const sellAtMid = policy.autonomy?.directions?.includes('SAUCE->HBAR');
+  if (okShape) { const l = await quote(proposal.from, proposal.to, proposal.amount); q = { out: l.out, hbar_value_of_in: proposal.from === 'HBAR' ? proposal.amount : sellAtMid ? Math.max(l.out, proposal.amount / market.sauce_per_hbar) : l.out, out_raw: l.out_raw.toString() }; }
   const guard = checkProposal(proposal, { ...ctx, quote: q, treasury_hbar: bal.hbar, treasury_sauce: bal.sauce });
   const swap = guard.ok && proposal.action === 'swap';
   if (swap && !okShape) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'pair or amount not supported' });
-  if (guard.ok && proposal.action === 'swap' && proposal.from === 'SAUCE' && !s.allowance_sauce) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'no router allowance for SAUCE yet (owner runs allow)' });
+  if (guard.ok && proposal.action === 'swap' && proposal.from === 'SAUCE' && guard.route !== 'autonomous' && !s.allowance_sauce) guard.ok = false, guard.violations.push({ rule: 'R1', msg: 'no router allowance for SAUCE yet (owner runs allow)' });
   // R13: the option the model names must be the move it proposes (a swap copies one priced option; a hold names none)
   const named = proposal?.option_id != null ? plan.options.find((o) => o.id === proposal.option_id) : null;
   const tied = proposal?.action === 'hold' ? proposal.option_id == null
@@ -532,32 +534,10 @@ async function runAutonomousSell(client, rec, { q, agentId }) {
   catch (e) { log(rec.id, 'autonomous sell not settled yet:', String(e.message).slice(0, 160), '-> node src/agent.mjs finish-auto', rec.id); return readRec(rec.id); }
 }
 
-/**
- * Send one transfer at most once: the saved id is read on the ledger first, then the treasury's transfers are scanned for one whose
- * memo names this move, and only then a new one is built, its id saved, and sent. Returns 'ok' | 'failed:<why>'; throws while unknown.
- */
-async function sendOnce(client, rec, key, { build, find, waitMs }) {
-  const A = rec.autonomous;
-  if (A[`${key}_ok`]) return 'ok';
-  if (A[`${key}_tx`]) {
-    const r = await settleTx(A[`${key}_tx`], { waitMs });
-    if (r.state === 'unknown') throw new Error(`the ledger cannot tell yet whether ${key} ${A[`${key}_tx`]} ran; try again in a few minutes`);
-    if (r.state === 'done' && r.result === 'SUCCESS') { A[`${key}_ok`] = true; save(rec); return 'ok'; }
-  }
-  const found = await find(); // throws if the mirror cannot be read: nothing is sent then
-  if (found.length) { A[`${key}_ok`] = true; A[`${key}_tx`] = found[0].transaction_id; save(rec); return 'ok'; }
-  if (A[`${key}_failed`]) return `failed:${A[`${key}_failed`]}`;
-  const tx = await build();
-  A[`${key}_tx`] = tx.transactionId.toString(); save(rec);
-  try { await submit(tx, client, `autonomous ${key}`); A[`${key}_ok`] = true; save(rec); return 'ok'; }
-  catch (e) {
-    const r = await settleTx(A[`${key}_tx`], { waitMs });
-    if (r.state === 'done' && r.result === 'SUCCESS') { A[`${key}_ok`] = true; save(rec); return 'ok'; }
-    if (r.state === 'unknown') throw new Error(`${key} ${A[`${key}_tx`]} sent, outcome not on the ledger yet (${String(e.message).slice(0, 80)})`);
-    A[`${key}_failed`] = r.state === 'absent' ? 'never reached consensus' : r.result; save(rec);
-    return `failed:${A[`${key}_failed`]}`;
-  }
-}
+/** sendOnceCore (src/autonomy.mjs) wired to the ledger, the send guard and the record file. */
+const sendOnce = (client, rec, key, { build, find, waitMs }) => sendOnceCore(rec.autonomous, key, {
+  settle: (id) => settleTx(id, { waitMs }), find, build, send: (tx) => submit(tx, client, `autonomous ${key}`), persist: () => save(rec),
+});
 
 export async function settleAutonomousSell(client, id, { agentId = client.operatorAccountId.toString(), waitMs = 300_000 } = {}) {
   const s = readState(); const rec = readRec(id); const p = rec.proposal; const A = rec.autonomous;
@@ -575,21 +555,23 @@ export async function settleAutonomousSell(client, id, { agentId = client.operat
   if (!s.history.some((h) => h.id === id)) { s.history.push({ at: Date.parse(got.executed_at) || Date.now(), hbar_value: got.received, id, route: 'autonomous' }); writeState(s); }
   save(rec);
   // 1) the proceeds, in native HBAR, to the treasury (at most once)
-  const pr = await sendOnce(client, rec, 'proceeds', {
+  // 1) the proceeds, in native HBAR, to the treasury (at most once); 2) only then the agent's SAUCE back from the allowance (at most once)
+  const { pr, rp } = await proceedsThenRepay(
+    () => sendOnce(client, rec, 'proceeds', {
     waitMs,
-    find: () => scanTreasury({ treasury: s.treasury, sinceTs: got.consensus, filter: (txs) => proceedsIn(txs, { id, treasury: s.treasury, agent: agentId }) }),
+    find: () => scanTreasury({ treasury: s.treasury, sinceTs: got.consensus, filter: (txs) => proceedsIn(txs, { id, treasury: s.treasury, agent: agentId, tinybar: A.out_raw }) }),
     build: () => buildProceedsPayment({ client, agentKey: keys.agent, agent: agentId, treasury: s.treasury, tinybar: A.out_raw, memo: proceedsMemo(id, A.swap_tx) }),
-  });
+  }),
+    () => sendOnce(client, rec, 'reimburse', {
+    waitMs,
+    find: () => scanTreasury({ treasury: s.treasury, sinceTs: got.consensus, filter: (txs) => sauceRepaymentsIn(txs, { id, treasury: s.treasury, raw: A.amount_in_raw }) }),
+    build: () => buildSauceReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw: BigInt(A.amount_in_raw), memo: repayMemo(id, A.swap_tx) }),
+  }),
+  );
   if (pr !== 'ok') {
     await postOnce(client, rec, s, 'failed', 'autonomous', { id, ok: false, step: 'proceeds', error: `${pr.slice(7)}: the agent keeps the WHBAR, the treasury paid nothing`, swap_tx: A.swap_tx });
     rec.status = 'autonomous_failed'; A.failed = 'proceeds'; save(rec); return rec;
   }
-  // 2) only now the agent is paid back its SAUCE from the treasury's allowance (at most once)
-  const rp = await sendOnce(client, rec, 'reimburse', {
-    waitMs,
-    find: () => scanTreasury({ treasury: s.treasury, sinceTs: got.consensus, filter: (txs) => sauceRepaymentsIn(txs, { id, treasury: s.treasury }) }),
-    build: () => buildSauceReimburse({ client, agentKey: keys.agent, treasury: s.treasury, agent: agentId, amountInRaw: BigInt(A.amount_in_raw), memo: repayMemo(id, A.swap_tx) }),
-  });
   if (rp !== 'ok') {
     await postOnce(client, rec, s, 'failed', 'autonomous', { id, ok: false, step: 'reimburse', error: `repayment ${rp.slice(7)}: the treasury got the HBAR, the agent paid for it with its own SAUCE`, swap_tx: A.swap_tx });
     rec.status = 'autonomous_failed'; A.failed = 'reimburse'; save(rec); return rec;

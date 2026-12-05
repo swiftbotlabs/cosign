@@ -541,7 +541,7 @@ Node 22+. Nothing below sends a transaction unless `COSIGN_LIVE=1`.
 
 ```bash
 npm ci --ignore-scripts
-npm test                                    # 212 tests: guard (v1, v2, v3), options, judgment and overrides, fees, autonomy tier (buys and sells), model chain, decision table, risk agent, loop caps, identity, key decoding, scheduler, owner reject, claim checks, reconciliation, server
+npm test                                    # 218 tests: guard (v1, v2, v3), options, judgment and overrides, fees, autonomy tier (buys and sells), model chain, decision table, risk agent, loop caps, identity, key decoding, scheduler, owner reject, claim checks, reconciliation, server
 node src/agent.mjs signals                  # read-only: the signals the next v2 decision will see
 node scripts/verify-claims.mjs              # read-only: every claim above checked against the mirror node (no keys); --md prints it with HashScan links
 node src/agent.mjs propose                  # dry: live market + options + model + guard + rehearsal; the schedule is built and signed offline
