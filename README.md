@@ -132,7 +132,7 @@ yet: in the one live v2 decision so far the trend argued for buying, and the mod
   money moving through a second account, not a real customer. `verify-claims --customer N` checks the payer, its key, the amount
   and the order.
 - **A live page** (`site/`: one static HTML page, no build step, no server) reads the mirror node in the browser: treasury balances
-  and the SAUCE share against the band (with a live quoter price), the allowance left, the hourly loop's last decision, the risk
+  and the SAUCE share against the band (with a live quoter price), the allowance left, the loop's last decision, the risk
   agent's newest signal and the last 15 trail messages decoded, each linked to HashScan. When a decision's model call fell back
   (e.g. Gemini answered 503), the trail says so (`fallback`) and the page shows it next to the model.
 **Round 5, 4 Dec (live on testnet):**
@@ -353,7 +353,7 @@ Output of `node scripts/verify-claims.mjs --loop 6 --identity --reject --autonom
 - **Reconciliation against the ledger, including our own mistake.** After each swap the agent reads what actually arrived and pauses
   itself if it is more than 1% off. Its first reading was wrong (0 SAUCE, trail #5), so it paused (#6); the reader was fixed, and the
   recheck (#7) and the resume (#8) sit next to the mistake on the same append-only topic.
-- **It keeps deciding when there is nothing to do.** The hourly loop posts each hold with its reasons and the allocation it saw, so the
+- **It keeps deciding when there is nothing to do.** The loop posts each hold with its reasons and the allocation it saw, so the
   idle hours are on the record too, with spending caps in code.
 
 ## What is on chain (Hedera testnet)
@@ -525,7 +525,7 @@ the gas price for contract calls. Testnet price candles are often junk, so 7-day
    a recheck clears it or the owner resumes.
 
 **The HCS trail** (`0.0.11717630`, only the agent key can post): `policy` (hash, treasury, threshold), `proposal` / `refused` / `hold`
-(move, expected out, live quote, option, simulated out, model, guard verdict, reasons, SAUCE share, `by: loop` for the hourly
+(move, expected out, live quote, option, simulated out, model, guard verdict, reasons, SAUCE share, `by: loop` for the
 loop), `scheduled`, `approval`, `reject`, `expired`, `reconciliation`, `pause`, `resume`, `allowance`, `deposit`, `identity`; under policy v2
 also `override`, `autonomous`, `risk-agent` and `correction` (append-only fixes of an earlier message, e.g. #47). Each message is JSON under 1024 bytes. Read it back with
 `node scripts/trail.mjs 0.0.11717630`.
@@ -609,7 +609,7 @@ once signed."
   and 5 HBAR a day; v2 allows 12 and 15 HBAR (a co-signed move must be worth about 10 HBAR to pass the fee rule) and at most 2.5 HBAR
   per move on the agent key. Both wait 30 minutes between moves and act only outside a 15-25% band (v2 also inside it on a strong
   trend, R12), and v2 refuses moves whose fees exceed 25% of their value, so most hours the right decision is to hold. Since the
-  hourly loop started, every hold is on the trail.
+  loop started, every hold is on the trail.
 - **Are the numbers real?** `verify-claims` recomputes each swap's output from the router's return value on the mirror node and
   checks the HBAR leg against the ledger's transfer list. Testnet gas is large next to these small moves (0.76 to 1.99 HBAR per co-signed swap, plus about 2 HBAR to
   create each schedule, whatever the size of the move; the autonomous buy cost 0.35 HBAR), and the trail and the page show it.
