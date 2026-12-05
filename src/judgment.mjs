@@ -33,6 +33,8 @@ export async function planOptionsV2(ctx) {
     for (const f of FRACTIONS_V2) cand.push([`${out.direction}-${Math.round(f * 100)}`, f === 1 ? 'rebalance_full' : 'rebalance_partial', buy, Math.abs(toTarget) * f]);
     // the largest move the autonomy tier can run alone, and the smallest move whose fees stay inside R10 on each route
     if (policy.autonomy && buy) cand.push([`${out.direction}-tier`, 'rebalance_partial', buy, Math.min(Math.abs(toTarget), policy.autonomy.max_move_hbar, ctx.allowance?.remaining_hbar ?? 0)]);
+    // policy v3: the largest sell the tier can run alone (bounded by the SAUCE allowance left, valued at the marginal rate)
+    if (policy.autonomy?.directions?.includes('SAUCE->HBAR') && !buy) cand.push([`${out.direction}-tier`, 'rebalance_partial', buy, Math.min(Math.abs(toTarget), policy.autonomy.max_move_hbar * 0.98, (ctx.allowance_sauce?.remaining_sauce ?? 0) / rate)]);
     for (const route of ['autonomous', 'cosign']) {
       const fee = moveFeeHbar({ route, direction: buy ? 'buy' : 'sell', fees: policy.fees, inputs: ctx.fee_inputs }).fee_hbar;
       if (fee) cand.push([`${out.direction}-floor-${route === 'autonomous' ? 'a' : 'c'}`, 'rebalance_partial', buy, Math.min(Math.abs(toTarget), (fee / L.max_fee_share) * 1.02)]);
@@ -46,7 +48,8 @@ export async function planOptionsV2(ctx) {
       const room = Math.max(0, buy ? edge * value - sauce / rate : sauce / rate - edge * value) * 0.98;
       const max = Math.min(room, P.max_move_hbar);
       cand.push([`pre-${out.direction}`, 'preemptive', buy, max]);
-      const fee = moveFeeHbar({ route: buy ? 'autonomous' : 'cosign', direction: buy ? 'buy' : 'sell', fees: policy.fees, inputs: ctx.fee_inputs }).fee_hbar;
+      const autoDir = policy.autonomy?.directions?.includes(buy ? 'HBAR->SAUCE' : 'SAUCE->HBAR');
+      const fee = moveFeeHbar({ route: autoDir ? 'autonomous' : 'cosign', direction: buy ? 'buy' : 'sell', fees: policy.fees, inputs: ctx.fee_inputs }).fee_hbar;
       if (fee) cand.push([`pre-${out.direction}-floor`, 'preemptive', buy, Math.min(max, (fee / L.max_fee_share) * 1.02)]);
     }
   }

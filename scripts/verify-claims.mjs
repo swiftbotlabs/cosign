@@ -25,7 +25,7 @@ import { policyHash } from '../src/policy.mjs';
 import { COSIGN } from '../src/identity.mjs';
 import { thresholdKey } from '../src/keys.mjs';
 import { checkRejection, formatter, mirrorTxId } from '../src/claims.mjs';
-import { checkPolicyChain, checkAutonomous, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
+import { checkPolicyChain, checkAutonomous, checkAutonomousSell, checkSauceAllowanceUse, checkAllowanceUse, checkAutonomousUnique, checkOverride, checkRiskPayment } from '../src/claims-v2.mjs';
 import { checkX402Payment, checkX402v2Payment, checkCustomerDeposit } from '../src/claims-r5.mjs';
 
 const args = process.argv.slice(2);
@@ -37,8 +37,9 @@ if (README && !MD) { console.error('--readme needs --md'); process.exit(2); }
 const policy = JSON.parse(fs.readFileSync(new URL('../policy.json', import.meta.url)));
 const PH = policyHash(policy);
 const policyV2 = JSON.parse(fs.readFileSync(new URL('../policy-v2.json', import.meta.url)));
-const KNOWN = { [PH]: 'policy.json', [policyHash(policyV2)]: 'policy-v2.json' };
-const POLICIES = { [PH]: policy, [policyHash(policyV2)]: policyV2 };
+const policyV3 = JSON.parse(fs.readFileSync(new URL('../policy-v3.json', import.meta.url)));
+const KNOWN = { [PH]: 'policy.json', [policyHash(policyV2)]: 'policy-v2.json', [policyHash(policyV3)]: 'policy-v3.json' };
+const POLICIES = { [PH]: policy, [policyHash(policyV2)]: policyV2, [policyHash(policyV3)]: policyV3 };
 const needN = (k) => { const v = opt(k); if (v == null) return null; const n = Number(v); if (!(Number.isInteger(n) && n >= 1 && n <= 1000)) { console.error(`usage: ${k} <1-1000>`); process.exit(2); } return n; };
 const AUTO_MIN = needN('--autonomy'), OVR_MIN = needN('--override'), RISK_MIN = needN('--risk'), X402_MIN = needN('--x402'), X402V2_MIN = needN('--x402v2'), CUST_MIN = needN('--customer');
 const results = [];
@@ -175,6 +176,20 @@ for (const a of autos) {
     }
     const reimb = rid ? (await getJson(`${MIRROR}/api/v1/transactions/${rid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') : null;
     const pol = POLICIES[chain.hashAt(a.seq)] || policyV2;
+    if (a.body.from === 'SAUCE') {
+      // policy v3 autonomous sell: swap paid to the agent, then the proceeds to the treasury, then the approved SAUCE repayment
+      const pid = mirrorTxId(a.body.proceeds_tx);
+      const proceeds = pid ? (await getJson(`${MIRROR}/api/v1/transactions/${pid}`)).transactions?.find((t) => t.name === 'CRYPTOTRANSFER') : null;
+      const agentEvm = acctA.evm_address;
+      const c = checkAutonomousSell({ msg: a, swap: swapTx ? { tx: swapTx, result } : null, proceeds, reimb, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, router: IDS.router, sauce: IDS.sauce }, tierMaxHbar: pol.autonomy?.max_move_hbar ?? 0, agentEvm });
+      const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+      claim(c.ok, `Autonomous sell for ${safe(a.body.id)}: ${safe(a.body.amount)} SAUCE -> ${safe(a.body.out)} HBAR on the agent key alone; the treasury got the HBAR before it repaid the SAUCE from its allowance`,
+        `swap ${swapTx ? L('CONTRACTCALL', `https://hashscan.io/testnet/transaction/${swapTx.consensus_timestamp}`) : 'not found'} ${swapTx ? T(swapTx.consensus_timestamp) : ''} sent by ${ACC(COSIGN.agent)}; ` +
+        `proceeds ${proceeds ? L('transfer', `https://hashscan.io/testnet/transaction/${proceeds.consensus_timestamp}`) : 'not found'} ${proceeds ? T(proceeds.consensus_timestamp) : ''}; ` +
+        `repaid by ${reimb ? L('approved SAUCE transfer', `https://hashscan.io/testnet/transaction/${reimb.consensus_timestamp}`) : 'no transfer found'} ${reimb ? T(reimb.consensus_timestamp) : ''}; trail ${S(a.seq)}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+      if (c.ok) autoExec.push({ id: a.body.id, at: Number(swapTx.consensus_timestamp) * 1000, hbar: a.body.out, rid, policy: pol, route: 'autonomous' });
+      continue;
+    }
     const c = checkAutonomous({ msg: a, swap: swapTx ? { tx: swapTx, result } : null, reimb, ids: { agent: COSIGN.agent, treasury: COSIGN.treasury, router: IDS.router }, tierMaxHbar: pol.autonomy?.max_move_hbar ?? 0, treasuryEvm });
     const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
     claim(c.ok, `Autonomous move for ${safe(a.body.id)}: ${safe(a.body.amount)} HBAR -> ${safe(a.body.out)} SAUCE on the agent key alone, paid to the treasury, then repaid from the allowance`,
@@ -245,6 +260,24 @@ if (grants.length || autos.length || AUTO_MIN != null) {
   claim(c.ok && grantMatches, `Autonomy tier: the treasury granted the agent ${al ? al.amount_granted / 1e8 : 0} HBAR on the ledger (cap ${policyV2.autonomy.max_allowance_hbar}); no autonomous move went above it`,
     `allowance ${ACC(COSIGN.treasury)} -> ${ACC(COSIGN.agent)}: granted ${al ? al.amount_granted / 1e8 : 'none'} HBAR ${al?.timestamp?.from ? T(al.timestamp.from) : ''}, left ${al ? al.amount / 1e8 : '-'}; grant on the trail ${lastGrant ? S(lastGrant.seq) : 'missing'} (${grantMatches ? 'matches' : 'MISMATCH'}); ` +
     `${c.approved} approved debit(s) of the treasury, ${c.used_hbar} HBAR since the grant, each <= tier ${policyV2.autonomy.max_move_hbar} HBAR${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
+}
+const sauceGrants = msgs.filter((m) => m.body?.type === 'allowance' && m.body.token === 'SAUCE' && /the agent/.test(String(m.body.spender || '')));
+if (sauceGrants.length) {
+  // policy v3: the treasury's SAUCE allowance to the agent, and every approved SAUCE debit of the treasury is a sell's repayment
+  const al = (await getJson(`${MIRROR}/api/v1/accounts/${COSIGN.treasury}/allowances/tokens?spender.id=${COSIGN.agent}&token.id=${IDS.sauce}`)).allowances?.find((x) => x.spender === COSIGN.agent) || null;
+  const debits = [];
+  for (let url = `${MIRROR}/api/v1/transactions?account.id=${COSIGN.treasury}&transactiontype=CRYPTOTRANSFER&limit=100&order=asc`, n = 0; url && n < 20; n++) {
+    const r = await getJson(url);
+    for (const t of r.transactions || []) for (const x of t.token_transfers || []) if (x.token_id === IDS.sauce && x.account === COSIGN.treasury && Number(x.amount) < 0) debits.push({ ...x, amount: Number(x.amount), consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id });
+    url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
+  }
+  const reimbIds = new Set(autos.filter((m) => m.body.from === 'SAUCE').map((m) => mirrorTxId(m.body.reimburse_tx)).filter(Boolean));
+  const c = checkSauceAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, capSauce: policyV3.autonomy.max_allowance_sauce });
+  const last = sauceGrants.at(-1);
+  const grantMatches = !!(al && Math.round(last.body.amount * 1e6) === al.amount_granted);
+  const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
+  claim(c.ok && grantMatches, `Autonomy tier (sells): the treasury granted the agent ${al ? al.amount_granted / 1e6 : 0} SAUCE on the ledger (cap ${policyV3.autonomy.max_allowance_sauce}); every SAUCE it drew was a sell's repayment`,
+    `allowance ${ACC(COSIGN.treasury)} -> ${ACC(COSIGN.agent)}: granted ${al ? al.amount_granted / 1e6 : 'none'} SAUCE, left ${al ? al.amount / 1e6 : '-'}; grant on the trail ${S(last.seq)}; ${c.approved} approved SAUCE debit(s), ${c.used_sauce} SAUCE since the grant${grantMatches ? '' : '\nFAILED: the newest grant on the trail does not match the ledger'}${bad.length ? `\nFAILED: ${bad.join('; ')}` : ''}`);
 }
 if (AUTO_MIN != null) claim(autoExec.length >= AUTO_MIN, `At least ${AUTO_MIN} autonomous move(s) checked on the ledger`, `${autoExec.length}: ${autoExec.map((e) => e.id).join(', ') || 'none'}`);
 

@@ -167,7 +167,7 @@ function checkV2(proposal, ctx, v) {
   }
 
   // R11 route (decided here) and R10 fee share
-  const r = routeFor({ policy, from: proposal.from, to: proposal.to, hbarValue: hv, allowance: ctx.allowance });
+  const r = routeFor({ policy, from: proposal.from, to: proposal.to, hbarValue: hv, allowance: ctx.allowance, amount: proposal.amount, allowanceSauce: ctx.allowance_sauce });
   const f = moveFeeHbar({ route: r.route, direction: proposal.from === 'HBAR' ? 'buy' : 'sell', fees: policy.fees, inputs: ctx.fee_inputs });
   const share = f.fee_hbar != null && hv > 0 ? f.fee_hbar / hv : null;
   if (share == null) bad('R10', `fee unknown (${f.why || 'no move value'}): refused`);

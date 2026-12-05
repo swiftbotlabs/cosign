@@ -46,7 +46,7 @@ export function decisionsFromTrail(msgs, { sinceSeq } = {}) {
       rows.push(row); byId.set(row.id, row);
     } else if (b.type === 'autonomous' && byId.has(b.id)) {
       const row = byId.get(b.id);
-      if (b.ok === true) { row.status = 'executed (autonomous)'; row.move = { route: 'autonomous', from: b.from, to: b.to, amount: b.amount, out: b.out, swap_tx: b.swap_tx, txs: [b.swap_tx, b.reimburse_tx].filter(Boolean) }; }
+      if (b.ok === true) { row.status = 'executed (autonomous)'; row.move = { route: 'autonomous', from: b.from, to: b.to, amount: b.amount, out: b.out, swap_tx: b.swap_tx, txs: [b.swap_tx, b.proceeds_tx, b.reimburse_tx].filter(Boolean) }; }
       else row.status = `autonomous failed (${clean(b.step, 12)})`;
     } else if (b.type === 'scheduled' && byId.has(b.id)) byId.get(b.id).status = 'scheduled, waiting for the owner';
     else if (b.type === 'reject' && byId.has(b.id)) byId.get(b.id).status = 'rejected by the owner';

@@ -4,7 +4,7 @@
 // signals (the payment names the signal, the signal verifies against the risk agent's registered key).
 import { PublicKey } from '@hiero-ledger/sdk';
 import { verifyRisk, riskPaymentMemo } from './risk.mjs';
-import { repayMemo } from './autonomy.mjs';
+import { repayMemo, proceedsMemo } from './autonomy.mjs';
 import { parseX402Memo } from './x402.mjs';
 
 const DECISION = ['proposal', 'refused', 'hold'];
@@ -62,10 +62,59 @@ export function checkAutonomous({ msg, swap, reimb, ids, tierMaxHbar, treasuryEv
   return { ok: checks.every(([, ok]) => ok), checks };
 }
 
+/**
+ * One autonomous SELL (policy v3): the agent's own SAUCE -> WHBAR swap paid to the agent, then the agent's HBAR payment of exactly that
+ * output to the treasury, then (only after it) an approved SAUCE transfer of exactly the swap's input from the treasury to the agent.
+ * @param swap { tx, result: { recipient, amountInRaw (SAUCE raw), outRaw (tinybar) } }; proceeds, reimb: mirror transactions or null
+ * @param ids { agent, treasury, router, sauce }; agentEvm: the agent's EVM address (the swap's recipient)
+ */
+export function checkAutonomousSell({ msg, swap, proceeds, reimb, ids, tierMaxHbar, agentEvm }) {
+  const b = msg?.body || {};
+  const inRaw = swap?.result ? BigInt(swap.result.amountInRaw) : null, outRaw = swap?.result ? BigInt(swap.result.outRaw) : null;
+  const ptr = proceeds?.transfers || [];
+  const tCredit = ptr.find((x) => x.account === ids.treasury && x.amount > 0);
+  const tt = reimb?.token_transfers || [];
+  const tDebit = tt.find((x) => x.token_id === ids.sauce && x.account === ids.treasury), aCredit = tt.find((x) => x.token_id === ids.sauce && x.account === ids.agent);
+  const after = (x, y) => !!(x && y && Number(x.consensus_timestamp) > Number(y.consensus_timestamp));
+  const checks = [
+    ['the swap: a successful call to the router, sent and paid by the agent account (no schedule, no owner key)',
+      !!(swap?.tx && swap.tx.name === 'CONTRACTCALL' && swap.tx.result === 'SUCCESS' && swap.tx.scheduled === false && swap.tx.entity_id === ids.router
+        && String(swap.tx.transaction_id).startsWith(`${ids.agent}-`))],
+    ['the swap paid its output (WHBAR) to the agent', !!(swap?.result && String(swap.result.recipient).toLowerCase() === String(agentEvm).toLowerCase())],
+    ['SAUCE in = the amount on the trail; HBAR out = the output on the trail, within the autonomy tier',
+      inRaw != null && Number(inRaw) === Math.round(b.amount * 1e6) && Number(outRaw) === Math.round(b.out * 1e8) && b.out <= tierMaxHbar + 1e-12],
+    ['then the agent paid the treasury exactly that output in HBAR', !!(proceeds && proceeds.name === 'CRYPTOTRANSFER' && proceeds.result === 'SUCCESS'
+      && String(proceeds.transaction_id).startsWith(`${ids.agent}-`) && tCredit && outRaw != null && BigInt(tCredit.amount) === outRaw && after(proceeds, swap?.tx)
+      && b64(proceeds.memo_base64) === proceedsMemo(b.id, b.swap_tx))],
+    ['only after that: an approved SAUCE transfer (allowance) of exactly the swap\'s input from the treasury to the agent, paid by the agent',
+      !!(reimb && reimb.name === 'CRYPTOTRANSFER' && reimb.result === 'SUCCESS' && String(reimb.transaction_id).startsWith(`${ids.agent}-`)
+        && tDebit && tDebit.is_approval === true && inRaw != null && BigInt(tDebit.amount) === -inRaw && aCredit && BigInt(aCredit.amount) === inRaw
+        && after(reimb, proceeds) && b64(reimb.memo_base64) === repayMemo(b.id, b.swap_tx))],
+  ];
+  return { ok: checks.every(([, ok]) => ok), checks };
+}
+
+/**
+ * The SAUCE allowance cap held (policy v3): every approved SAUCE debit of the treasury is an autonomous sell's repayment on the trail,
+ * and since the current grant they add up to exactly granted - remaining.
+ * @param debits [{ consensus_timestamp, transaction_id, amount (raw, negative), is_approval }] treasury SAUCE legs; allowance: mirror token allowance or null
+ */
+export function checkSauceAllowanceUse({ debits, allowance, reimbTxIds, capSauce }) {
+  const approved = debits.filter((d) => d.is_approval === true && d.amount < 0);
+  const since = allowance ? approved.filter((d) => Number(d.consensus_timestamp) >= Number(allowance.timestamp?.from || 0)) : [];
+  const used = since.reduce((s, d) => s - d.amount, 0);
+  const checks = [
+    ['a SAUCE allowance from the treasury to the agent is on the ledger, within the policy cap', !!(allowance && allowance.amount_granted > 0 && allowance.amount_granted <= Math.round(capSauce * 1e6))],
+    ['every approved SAUCE debit of the treasury is the repayment of an autonomous sell on the trail', approved.every((d) => reimbTxIds.has(d.transaction_id))],
+    ['since the grant, approved SAUCE debits add up to exactly granted - remaining (the network enforced the cap)', !!allowance && used === allowance.amount_granted - allowance.amount],
+  ];
+  return { ok: checks.every(([, ok]) => ok), checks, approved: approved.length, used_sauce: used / 1e6 };
+}
+
 /** No autonomous move is claimed twice: ids, swaps and repayments on the trail are all different (a double repayment cannot hide). */
 export function checkAutonomousUnique(bodies) {
   const dup = (k) => { const v = bodies.map((b) => b?.[k]).filter((x) => x != null); return v.length !== new Set(v).size; };
-  const checks = [['each autonomous move, its swap and its repayment appear on the trail once', !dup('id') && !dup('swap_tx') && !dup('reimburse_tx')]];
+  const checks = [['each autonomous move, its swap, its proceeds and its repayment appear on the trail once', !dup('id') && !dup('swap_tx') && !dup('reimburse_tx') && !dup('proceeds_tx')]];
   return { ok: checks.every(([, ok]) => ok), checks };
 }
 

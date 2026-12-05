@@ -1,0 +1,111 @@
+{
+  "name": "Cosign treasury policy v3 (v2 + autonomous sells)",
+  "version": 2,
+  "rules": [
+    {
+      "id": "R1",
+      "text": "Only swap along allowed pairs: HBAR -> SAUCE and SAUCE -> HBAR on SaucerSwap V2 pool fee 0.30%."
+    },
+    {
+      "id": "R2",
+      "text": "One move is at most 12 HBAR (or its SAUCE equivalent at the live quote); a move the agent runs alone (R11) at most 2.5 HBAR in either direction."
+    },
+    {
+      "id": "R3",
+      "text": "All moves in a rolling 24 hours add up to at most 15 HBAR."
+    },
+    {
+      "id": "R4",
+      "text": "Slippage tolerance is at most 3%."
+    },
+    {
+      "id": "R5",
+      "text": "At least 30 minutes between two moves."
+    },
+    {
+      "id": "R6",
+      "text": "The treasury keeps at least 1 HBAR after any move."
+    },
+    {
+      "id": "R7",
+      "text": "The expected output the agent states must match the live quote within 0.5%."
+    },
+    {
+      "id": "R8",
+      "text": "Every move outside the autonomy tier (R11) is co-signed by the owner (2-of-2 threshold key); the agent alone cannot execute it."
+    },
+    {
+      "id": "R9",
+      "text": "Target 20% of treasury value in SAUCE, band 15%-25%. Outside the band a move goes toward 20% (fully or partly) and never lands past the band on the other side; holding is allowed when the signals argue for it. Inside the band only a pre-emptive move (R12)."
+    },
+    {
+      "id": "R10",
+      "text": "Network fees for a move (ScheduleCreate, ScheduleSign, swap gas limit, transfers; estimated in code from the fee schedule, the live gas price and the exchange rate) are at most 25% of the move's HBAR value."
+    },
+    {
+      "id": "R11",
+      "text": "Autonomy tier: a move worth at most 2.5 HBAR runs on the agent key alone, in either direction. The agent fronts it from its own account and is paid back from an allowance the treasury granted it on the ledger with both keys: HBAR (at most 5) for a buy, SAUCE (at most 250) for a sell. A sell is paid back only after the treasury has received its HBAR. Above the tier, or past an allowance, the move needs the owner's co-sign."
+    },
+    {
+      "id": "R12",
+      "text": "A pre-emptive move inside the band is at most 2.5 HBAR, lands between 17% and 23%, follows the 24 h pool trend (buy only if SAUCE rose at least 3% against HBAR, sell only if it fell at least 3%), and needs the pool signal to be available."
+    },
+    {
+      "id": "R13",
+      "text": "Every decision names the signals that drove it; when it differs from the plain band rule, an override record with both answers goes on the trail."
+    }
+  ],
+  "limits": {
+    "pairs": [
+      [
+        "HBAR",
+        "SAUCE"
+      ],
+      [
+        "SAUCE",
+        "HBAR"
+      ]
+    ],
+    "max_per_move_hbar": 12,
+    "max_per_day_hbar": 15,
+    "max_slippage": 0.03,
+    "cooldown_minutes": 30,
+    "min_reserve_hbar": 1,
+    "quote_tolerance": 0.005,
+    "max_fee_share": 0.25
+  },
+  "target": {
+    "sauce_share": 0.2,
+    "band": [
+      0.15,
+      0.25
+    ]
+  },
+  "autonomy": {
+    "max_move_hbar": 2.5,
+    "max_allowance_hbar": 5,
+    "max_allowance_sauce": 250,
+    "directions": [
+      "HBAR->SAUCE",
+      "SAUCE->HBAR"
+    ]
+  },
+  "preempt": {
+    "max_move_hbar": 2.5,
+    "inner_band": [
+      0.17,
+      0.23
+    ],
+    "min_trend_24h_pct": 3
+  },
+  "fees": {
+    "schedule_create_usd": 0.1,
+    "schedule_sign_usd": 0.0011,
+    "transfer_usd": 0.0001,
+    "buy_gas_limit_max": 300000,
+    "buy_gas_limit_min": 220000,
+    "sell_gas_limit": 1000000,
+    "source": "Hedera fee schedule (ScheduleCreate of a contract call $0.10), checked against this agent's own ScheduleCreate/ScheduleSign/CryptoTransfer charges on the mirror node; gas is billed on the gas limit at the live gas price; an autonomous sell swaps SAUCE for WHBAR paid to the agent (no unwrap: the router's unwrapWHBAR spent 765,311 of 910,393 gas in our 4 Dec co-signed sell) and the agent pays the treasury native HBAR, so its gas limit is 250,000",
+    "sell_auto_gas_limit": 250000
+  }
+}

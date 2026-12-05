@@ -13,6 +13,7 @@ import {
 } from '@hiero-ledger/sdk';
 import { Interface, AbiCoder } from 'ethers';
 import { IDS, longZero, pathFor, DEC, ethCall } from './market.mjs';
+import { autoSellCalldata } from './autonomy.mjs';
 
 export const LIVE = process.env.COSIGN_LIVE === '1';
 
@@ -186,11 +187,15 @@ export async function estimateBuyGas({ fromEvm, proposal, minOutRaw }) {
  * no key, nothing sent). Catches a missing allowance, a short balance or a revert before the owner is asked to co-sign.
  * Returns { ok, out (human units of proposal.to), out_raw, error }.
  */
-export async function simulateSwap({ treasury, proposal, minOutRaw, fromEvm }) {
+export async function simulateSwap({ treasury, proposal, minOutRaw, fromEvm, autoSell = false }) {
   const amountInRaw = BigInt(Math.round(proposal.amount * 10 ** DEC[proposal.from]));
   const deadlineSec = Math.floor(Date.now() / 1000) + 3600;
   const buy = proposal.from === 'HBAR';
+  // an autonomous sell (policy v3) is the agent's own SAUCE -> WHBAR swap paid to the agent: simulated from the agent's address, so a
+  // missing float or router allowance refuses it here
+  if (autoSell && (buy || !fromEvm)) return { ok: false, out: null, out_raw: null, error: 'an autonomous sell is simulated from the agent, SAUCE -> HBAR' };
   const data = buy ? buyCalldata({ to: proposal.to, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec })
+    : autoSell ? autoSellCalldata({ amountInRaw, minOutRaw, recipient: fromEvm, deadlineSec })
     : sellCalldata({ from: proposal.from, amountInRaw, minOutRaw, recipient: longZero(treasury), deadlineSec });
   try {
     // from the treasury (a co-signed schedule runs as the treasury) or from the agent (autonomy tier: the agent sends, the treasury receives)
