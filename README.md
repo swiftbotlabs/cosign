@@ -24,7 +24,7 @@ Hedera testnet. Built for ETHGlobal Agentic Markets (3-6 Dec 2026), Start from S
 npm ci --ignore-scripts && node scripts/verify-claims.mjs
 ```
 
-Expected: one `PASS` line per claim, ending with `46/46 claims PASS` and exit code 0 (count on 5 Dec 04:25 UTC; it grows by a
+Expected: one `PASS` line per claim, ending with `48/48 claims PASS` and exit code 0 (count on 5 Dec 05:12 UTC, after policy v3 and the SAUCE grant; it grows by a
 line for each new executed move or owner rejection). Any `FAIL` line says which number did not match, and the exit code is 1.
 
 It reads only the public testnet mirror node and prints PASS or FAIL for each claim with the numbers it recomputed: the treasury's
