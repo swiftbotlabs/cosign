@@ -8,6 +8,7 @@
 //   allow <sauce>         owner + agent sign a capped SAUCE allowance to the router (needed for sells)
 //   deposit <hbar> [--from customer]  pay HBAR into the treasury: from the operating account (default), or from the separate customer
 //                         account (its own key signs, it pays the fee); the trail names the payer account. Nothing leaves the treasury.
+//   refund <hbar>         the treasury pays the customer back (2-of-2: owner + agent sign; a plain outflow, no allowance used) (live)
 //   customer-setup <hbar> create the customer account (new key -> ~/agent/secrets/hedera_customer.env mode 600; funded by the operator)
 //   resume                owner lifts a pause (after a failed reconciliation)
 //   policy v1|v2          owner switches the policy: owner key signs the new hash, the agent posts it on the trail (live)
@@ -43,7 +44,7 @@ import { readAllowance, buildAutonomousBuy, buildReimburse, buildAllowanceGrant,
 import { readRiskSignal, riskPaymentMemo, RISK_PRICE_HBAR, RISK_VALID_MIN } from './risk.mjs';
 import { fetchSignalX402, checkSignalMsg, buildX402Transfer } from './x402.mjs';
 import { fetchSignalX402v2, cosignHederaSigner, checkSettledV2, mirrorIdV2 } from './x402v2.mjs';
-import { readCustomerSecret, buildCustomerDeposit, createCustomer, customerClient } from './customer.mjs';
+import { readCustomerSecret, buildCustomerDeposit, createCustomer, customerClient, buildTreasuryPayment, MAX_REFUND_HBAR } from './customer.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 // COSIGN_DATA_DIR: keep a rehearsal's state and records apart from the real ones (default: data/ in the repo)
@@ -820,6 +821,20 @@ async function main() {
       const t = await submit(new TransferTransaction().addHbarTransfer(op, new Hbar(-amt)).addHbarTransfer(s.treasury, new Hbar(amt)), client, 'deposit');
       const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'deposit', body: { from: op, payer: 'operator', to: s.treasury, hbar: amt, tx: t.txId } });
       log('deposit', amt, 'HBAR ->', s.treasury, t.txId, 'trail seq', m.seq);
+    }
+    else if (cmd === 'refund') {
+      // money paid OUT of the treasury to the customer (a refund): both keys sign, the agent pays the fee, the trail records it.
+      // Send-once: the transaction id is saved in state.json before it is sent; a saved one is never rebuilt (check it on HashScan).
+      const s = readState(); const amt = Number(arg);
+      if (!s.treasury || !s.customer || !(amt > 0 && amt <= MAX_REFUND_HBAR)) throw new Error(`usage: refund <HBAR 0-${MAX_REFUND_HBAR}> after setup and customer-setup`);
+      if (s.refund_pending) throw new Error(`a refund was already sent or attempted (${s.refund_pending.tx}): check ${hashscan('transaction', s.refund_pending.tx)} before anything else`);
+      const tx = await buildTreasuryPayment({ client, agentKey: keys.agent, ownerKey: keys.owner, treasury: s.treasury, to: s.customer, hbar: amt, memo: 'Cosign: refund to customer (owner co-signed)' });
+      if (!LIVE) { log('dry: refund', amt, 'HBAR', s.treasury, '->', s.customer, 'built and signed by both keys offline,', tx.toBytes().length, 'bytes; nothing sent'); return; }
+      s.refund_pending = { tx: tx.transactionId.toString(), hbar: amt, to: s.customer, at: new Date().toISOString() }; writeState(s);
+      const r = await submit(tx, client, 'treasury refund');
+      const m = await trail({ client, agentKey: keys.agent, topicId: s.topic, type: 'payment', body: { from: s.treasury, to: s.customer, hbar: amt, purpose: 'refund to the customer', signed_by: 'agent + owner (2 of 2)', tx: r.txId } });
+      const s2 = readState(); s2.refund_pending = { ...s2.refund_pending, done: true, seq: m.seq }; writeState(s2);
+      log('refund', amt, 'HBAR', s.treasury, '->', s.customer, r.txId, 'trail seq', m.seq);
     }
     else if (cmd === 'customer-setup') {
       const s = readState(); const fund = Number(arg);

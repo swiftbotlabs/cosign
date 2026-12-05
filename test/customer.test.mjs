@@ -147,3 +147,23 @@ test('the creation id is written to the key file before the creation is sent (a 
   assert.match(seen, /^0\.0\.8008@/);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
+
+test('refund: treasury -> customer HBAR, signed by both keys, agent pays the fee, no approval; caps and bad ids refused', async () => {
+  const { buildTreasuryPayment } = await import('../src/customer.mjs');
+  const { PrivateKey: PK, Client: C, AccountId: A, TransferTransaction: TT } = await import('@hiero-ledger/sdk');
+  const agentKey = PK.generateECDSA(), ownerKey = PK.generateECDSA();
+  const c = C.forTestnet().setOperator(A.fromString('0.0.1001'), agentKey);
+  try {
+    const tx = await buildTreasuryPayment({ client: c, agentKey, ownerKey, treasury: '0.0.5005', to: '0.0.7007', hbar: 14 });
+    assert.ok(tx instanceof TT);
+    const m = new Map([...tx.hbarTransfers].map(([k, v]) => [k.toString(), v.toTinybars().toString()]));
+    assert.equal(m.get('0.0.5005'), '-1400000000'); assert.equal(m.get('0.0.7007'), '1400000000'); assert.equal(m.size, 2);
+    assert.ok(tx.hbarTransfersList.every((t) => t.isApproved === false), 'no approved (allowance) leg');
+    assert.equal(tx.transactionId.accountId.toString(), '0.0.1001', 'the agent pays the fee');
+    const sig = [...tx._signedTransactions.list[0].sigMap.sigPair].map((p) => Buffer.from(p.pubKeyPrefix).toString('hex'));
+    assert.ok(sig.includes(agentKey.publicKey.toStringRaw()) && sig.includes(ownerKey.publicKey.toStringRaw()), 'both keys signed');
+    await assert.rejects(buildTreasuryPayment({ client: c, agentKey, ownerKey, treasury: '0.0.5005', to: '0.0.7007', hbar: 20.01 }), /0-20/);
+    await assert.rejects(buildTreasuryPayment({ client: c, agentKey, ownerKey, treasury: '0.0.5005', to: '0.0.5005', hbar: 1 }), /bad/);
+    await assert.rejects(buildTreasuryPayment({ client: c, agentKey, ownerKey: null, treasury: '0.0.5005', to: '0.0.7007', hbar: 1 }), /owner key/);
+  } finally { c.close(); }
+});

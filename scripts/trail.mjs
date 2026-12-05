@@ -47,6 +47,7 @@ const summary = (b) => {
   if (t === 'approval') return `schedule ${clean(b.schedule, 20)} co-signed by ${clean(b.signed_by, 24)}: ${clean(b.swap, 20)}`;
   if (t === 'reconciliation') return `expected ${b.expected} got ${b.actual} (${b.deviation_pct}%) ${b.ok ? 'ok' : 'NOT OK'}${b.recheck ? ' [recheck]' : ''}`;
   if (t === 'deposit') return `${b.hbar} HBAR paid in from ${clean(b.from, 20)}`;
+  if (t === 'payment') return `${b.hbar} HBAR paid out to ${clean(b.to, 20)} (${clean(b.purpose, 30)}), signed by ${clean(b.signed_by, 24)}`;
   if (t === 'allowance') return b.spender
     ? `${b.amount} ${clean(b.token, 8)} allowance to ${clean(b.spender, 30)}, signed by ${clean(b.signed_by, 20)}`
     : `${b.amount} ${clean(b.token, 8)} router allowance, signed by ${clean(b.signed_by, 20)}`;

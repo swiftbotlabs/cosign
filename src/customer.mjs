@@ -46,6 +46,26 @@ export async function buildCustomerDeposit({ client, customerKey, customer, trea
   return tx;
 }
 
+export const MAX_REFUND_HBAR = 20;
+/**
+ * A payment OUT of the treasury (e.g. a refund to a customer): a plain HBAR transfer treasury -> recipient. The treasury is 2-of-2, so
+ * both keys sign (the owner co-signs every outflow that is not the agent's capped tier); the agent's account pays the fee. No approval
+ * flag: it does not touch the agent's allowances.
+ */
+export async function buildTreasuryPayment({ client, agentKey, ownerKey, treasury, to, hbar, memo }) {
+  if (!ACCT.test(String(to)) || !ACCT.test(String(treasury)) || to === treasury) throw new Error('bad treasury or recipient id');
+  if (!(Number.isFinite(hbar) && hbar > 0 && hbar <= MAX_REFUND_HBAR)) throw new Error(`payment must be 0-${MAX_REFUND_HBAR} HBAR`);
+  if (!ownerKey) throw new Error('the owner key is needed: the treasury is 2-of-2');
+  const amt = Hbar.fromTinybars(Math.round(hbar * 1e8));
+  const tx = new TransferTransaction()
+    .setTransactionId(TransactionId.generate(client.operatorAccountId))
+    .addHbarTransfer(AccountId.fromString(treasury), amt.negated()).addHbarTransfer(AccountId.fromString(to), amt)
+    .setTransactionMemo(String(memo || 'Cosign: payment from the treasury (owner co-signed)').slice(0, 100))
+    .freezeWith(client);
+  await tx.sign(agentKey); await tx.sign(ownerKey);
+  return tx;
+}
+
 /** A client whose operator is the customer (so the agent's key never signs the customer's payment). */
 export function customerClient(account, key) {
   const c = Client.forTestnet().setOperator(AccountId.fromString(account), key); c.setDefaultMaxTransactionFee(new Hbar(1));
