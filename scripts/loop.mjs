@@ -86,7 +86,11 @@ try {
       : rec.not_scheduled || `${rec.proposal.amount} ${rec.proposal.from} -> ${rec.proposal.to}${rec.schedule ? `, schedule ${rec.schedule.id}, waits for the owner (${LOOP_LIMITS.owner_window_min} min)` : ''}`;
     loop = recordCycle(loop, { now, ok: rec.status !== 'autonomous_failed', posted, scheduled: !!rec.schedule, summary: `${decision} ${rec.id}` });
     writeLoop(loop);
-    const tag = rec.v2 ? `[v2 ${rec.guard?.route || '-'}${rec.v2.override ? ` OVERRIDE band=${rec.v2.band_rule}` : ''}] ` : '';
+    // The label names the policy actually in force (v2, v3...), and which model answered: when quota errors made the loop skip
+    // models, the log says so (the same facts are in the record and on the trail as model / model_skipped).
+    const pv = /policy v(\d+)/i.exec(rec.policy?.name || '')?.[1] || '2';
+    const who = rec.model ? ` model=${rec.model}${rec.model_version && rec.model_version !== rec.model ? `(${rec.model_version})` : ''}${rec.model_skipped?.length ? ` after ${rec.model_skipped.join(', ')}` : ''}` : '';
+    const tag = rec.v2 ? `[v${pv} ${rec.guard?.route || '-'}${rec.v2.override ? ` OVERRIDE band=${rec.v2.band_rule}` : ''}${who}] ` : '';
     append(logLine({ now, rc: 0, mode, decision, id: rec.id, share: rec.options?.share_now_pct, seq: last?.seq, loop, operatorHbar, why: tag + why }));
   }
 } catch (e) {

@@ -495,7 +495,9 @@ the gas price for contract calls. Testnet price candles are often junk, so 7-day
    (the record names the version that answered, e.g. `gemini-3.8-flash`), `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, then Groq
    `openai/gpt-oss-120b`; temperature 0.2, JSON mode. A per-minute 429 or a 503 gets one retry after 8 s; a per-day quota is skipped at
    once (the free tier allows about 20 calls a day per model). Every model skipped is on the trail (`fallback`), so a decision by a
-   fallback model is visible as one. A hold is a decision too, and it is posted to the trail.
+   fallback model is visible as one. On 5 Dec the free daily quota of `gemini-3.5-flash` was already used up, so the cycles from 04:56 UTC were
+   answered by `gemini-flash-latest` (`gemini-3.8-flash`) or, when that was out too, `gemini-3.1-flash-lite` (#75); each loop log line
+   names the model that answered and the ones it skipped. A hold is a decision too, and it is posted to the trail.
 3. **The guard checks it** (`src/policy.mjs`), with a fresh live quote for the proposed amount. Numbers come from `policy.json` (policy v1; `policy-v2.json`
    raises R2 and R3 to 12 and 15 HBAR, caps a move on the agent key at 2.5 HBAR and adds R10-R13, [above](#policy-v2-judgment-fees-an-autonomy-tier-and-a-second-agent)):
 
