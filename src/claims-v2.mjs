@@ -99,13 +99,16 @@ export function checkAutonomousSell({ msg, swap, proceeds, reimb, ids, tierMaxHb
  * and since the current grant they add up to exactly granted - remaining.
  * @param debits [{ consensus_timestamp, transaction_id, amount (raw, negative), is_approval }] treasury SAUCE legs; allowance: mirror token allowance or null
  */
-export function checkSauceAllowanceUse({ debits, allowance, reimbTxIds, capSauce }) {
-  const approved = debits.filter((d) => d.is_approval === true && d.amount < 0);
+export function checkSauceAllowanceUse({ debits, allowance, reimbTxIds, capSauce, spender }) {
+  // Scope: approved debits the agent submitted itself: a top-level transfer (nonce 0), paid by the agent, not scheduled. A co-signed
+  // router swap (e.g. the 4 Dec sell) pulls SAUCE in a child transfer (nonce > 0) of a scheduled contract call, under the treasury's
+  // own router allowance with the owner's signature: not a use of the agent's allowance.
+  const approved = debits.filter((d) => d.is_approval === true && d.amount < 0 && (!spender || (String(d.transaction_id).startsWith(`${spender}-`) && d.scheduled !== true && !(d.nonce > 0))));
   const since = allowance ? approved.filter((d) => Number(d.consensus_timestamp) >= Number(allowance.timestamp?.from || 0)) : [];
   const used = since.reduce((s, d) => s - d.amount, 0);
   const checks = [
     ['a SAUCE allowance from the treasury to the agent is on the ledger, within the policy cap', !!(allowance && allowance.amount_granted > 0 && allowance.amount_granted <= Math.round(capSauce * 1e6))],
-    ['every approved SAUCE debit of the treasury is the repayment of an autonomous sell on the trail', approved.every((d) => reimbTxIds.has(d.transaction_id))],
+    ['every approved SAUCE debit of the treasury made by the agent is the repayment of an autonomous sell on the trail', approved.every((d) => reimbTxIds.has(d.transaction_id))],
     ['since the grant, approved SAUCE debits add up to exactly granted - remaining (the network enforced the cap)', !!allowance && used === allowance.amount_granted - allowance.amount],
   ];
   return { ok: checks.every(([, ok]) => ok), checks, approved: approved.length, used_sauce: used / 1e6 };
@@ -124,13 +127,14 @@ export function checkAutonomousUnique(bodies) {
  * @param debits [{ consensus_timestamp, transaction_id, amount (tinybar, negative), is_approval }] treasury HBAR legs from the mirror
  * @param allowance { amount_granted, amount, timestamp: { from } } (mirror, tinybar) or null; reimbTxIds: Set of mirror tx ids on the trail
  */
-export function checkAllowanceUse({ debits, allowance, reimbTxIds, tierMaxHbar, capHbar }) {
-  const approved = debits.filter((d) => d.is_approval === true && d.amount < 0);
+export function checkAllowanceUse({ debits, allowance, reimbTxIds, tierMaxHbar, capHbar, spender }) {
+  // Same scope as the SAUCE check: only approved debits paid by the spender (the agent) use the agent's allowance.
+  const approved = debits.filter((d) => d.is_approval === true && d.amount < 0 && (!spender || (String(d.transaction_id).startsWith(`${spender}-`) && d.scheduled !== true && !(d.nonce > 0))));
   const since = allowance ? approved.filter((d) => Number(d.consensus_timestamp) >= Number(allowance.timestamp?.from || 0)) : [];
   const used = since.reduce((s, d) => s - d.amount, 0);
   const checks = [
     ['an HBAR allowance from the treasury to the agent is on the ledger, within the policy cap', !!(allowance && allowance.amount_granted > 0 && allowance.amount_granted <= Math.round(capHbar * 1e8))],
-    ['every approved debit of the treasury is the reimbursement of an autonomous move on the trail', approved.every((d) => reimbTxIds.has(d.transaction_id))],
+    ['every approved debit of the treasury made by the agent is the reimbursement of an autonomous move on the trail', approved.every((d) => reimbTxIds.has(d.transaction_id))],
     ['no approved debit is above the autonomy tier', approved.every((d) => -d.amount <= Math.round(tierMaxHbar * 1e8))],
     ['since the grant, approved debits add up to exactly granted - remaining (the network enforced the cap)', !!allowance && used === allowance.amount_granted - allowance.amount && used <= allowance.amount_granted],
   ];

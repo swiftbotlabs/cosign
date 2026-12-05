@@ -214,6 +214,16 @@ test('verify-claims, SAUCE allowance: the cap and every approved debit are accou
   assert.equal(checkSauceAllowanceUse({ debits: [d, { ...d, transaction_id: 'X' }], allowance, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
   assert.equal(checkSauceAllowanceUse({ debits: [d], allowance: { ...allowance, amount_granted: 251_000_000, amount: 130_500_000 }, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
   assert.equal(checkSauceAllowanceUse({ debits: [d], allowance: null, reimbTxIds: new Set(['R1']), capSauce: 250 }).ok, false);
+  // Scope (5 Dec): a pre-grant co-signed router debit, paid by the treasury's schedule, is not a use of the agent's allowance -> PASS;
+  // a post-grant approved debit paid by the agent that is not a repayment on the trail -> FAIL.
+  const a = { ...d, transaction_id: `${AGENT}-105-0` }, ok2 = new Set([a.transaction_id]);
+  const router = { consensus_timestamp: '50.0', transaction_id: `${AGENT}-49-0`, nonce: 3, amount: -23_750_000, is_approval: true };   // the real 4 Dec shape: a child transfer (nonce 3) under the agent's schedule id
+  assert.equal(checkSauceAllowanceUse({ debits: [router, a], allowance, reimbTxIds: ok2, capSauce: 250, spender: AGENT }).ok, true);
+  assert.equal(checkSauceAllowanceUse({ debits: [router, a], allowance, reimbTxIds: ok2, capSauce: 250 }).ok, false);   // unscoped: the old bug
+  const stray = { consensus_timestamp: '106.0', transaction_id: `${AGENT}-106-0`, amount: -1_000_000, is_approval: true };
+  assert.equal(checkSauceAllowanceUse({ debits: [router, a, stray], allowance, reimbTxIds: ok2, capSauce: 250, spender: AGENT }).ok, false);
+  assert.equal(checkSauceAllowanceUse({ debits: [{ ...router, nonce: 0 }, a], allowance, reimbTxIds: ok2, capSauce: 250, spender: AGENT }).ok, false); // a top-level stray still fails
+  assert.equal(checkSauceAllowanceUse({ debits: [{ ...router, nonce: 0, scheduled: true }, a], allowance, reimbTxIds: ok2, capSauce: 250, spender: AGENT }).ok, true); // a co-signed schedule is not the agent's allowance
 });
 
 import { sendOnceCore, proceedsThenRepay, sdkTxId } from '../src/autonomy.mjs';

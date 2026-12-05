@@ -247,11 +247,11 @@ if (grants.length || autos.length || AUTO_MIN != null) {
   const debits = [];
   for (let url = `${MIRROR}/api/v1/transactions?account.id=${COSIGN.treasury}&transactiontype=CRYPTOTRANSFER&limit=100&order=asc`, n = 0; url && n < 20; n++) {
     const r = await getJson(url);
-    for (const t of r.transactions || []) for (const x of t.transfers || []) if (x.account === COSIGN.treasury && x.amount < 0) debits.push({ ...x, consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id });
+    for (const t of r.transactions || []) for (const x of t.transfers || []) if (x.account === COSIGN.treasury && x.amount < 0) debits.push({ ...x, consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id, scheduled: t.scheduled === true, nonce: Number(t.nonce || 0) });
     url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
   }
   const reimbIds = new Set(autos.map((a) => mirrorTxId(a.body.reimburse_tx)).filter(Boolean));
-  const c = checkAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, tierMaxHbar: policyV2.autonomy.max_move_hbar, capHbar: policyV2.autonomy.max_allowance_hbar });
+  const c = checkAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, tierMaxHbar: policyV2.autonomy.max_move_hbar, capHbar: policyV2.autonomy.max_allowance_hbar, spender: COSIGN.agent });
   const u = checkAutonomousUnique(autos.map((m) => m.body));
   if (!u.ok) c.ok = false, c.checks.push(...u.checks.filter(([, ok]) => !ok));
   const lastGrant = grants.at(-1);
@@ -268,11 +268,11 @@ if (sauceGrants.length) {
   const debits = [];
   for (let url = `${MIRROR}/api/v1/transactions?account.id=${COSIGN.treasury}&transactiontype=CRYPTOTRANSFER&limit=100&order=asc`, n = 0; url && n < 20; n++) {
     const r = await getJson(url);
-    for (const t of r.transactions || []) for (const x of t.token_transfers || []) if (x.token_id === IDS.sauce && x.account === COSIGN.treasury && Number(x.amount) < 0) debits.push({ ...x, amount: Number(x.amount), consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id });
+    for (const t of r.transactions || []) for (const x of t.token_transfers || []) if (x.token_id === IDS.sauce && x.account === COSIGN.treasury && Number(x.amount) < 0) debits.push({ ...x, amount: Number(x.amount), consensus_timestamp: t.consensus_timestamp, transaction_id: t.transaction_id, scheduled: t.scheduled === true, nonce: Number(t.nonce || 0) });
     url = r.links?.next ? `${MIRROR}${r.links.next}` : null;
   }
   const reimbIds = new Set(autos.filter((m) => m.body.from === 'SAUCE').map((m) => mirrorTxId(m.body.reimburse_tx)).filter(Boolean));
-  const c = checkSauceAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, capSauce: policyV3.autonomy.max_allowance_sauce });
+  const c = checkSauceAllowanceUse({ debits, allowance: al, reimbTxIds: reimbIds, capSauce: policyV3.autonomy.max_allowance_sauce, spender: COSIGN.agent });
   const last = sauceGrants.at(-1);
   const grantMatches = !!(al && Math.round(last.body.amount * 1e6) === al.amount_granted);
   const bad = c.checks.filter(([, ok]) => !ok).map(([n]) => n);
