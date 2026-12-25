@@ -190,8 +190,11 @@
     for (const x of r.messages || []) { const b = b64json(x.message); if (b?.type === 'signal') { m = x; body = b; break; } }
     if (!m) throw new Error('no signal on the risk topic yet');
     const t = Number(m.consensus_timestamp);
-    $('risk-regime').textContent = str(body.regime, 20);
-    $('risk-score').textContent = `score ${Number.isInteger(body.score) ? body.score : '–'} / 100`;
+    // "unknown" is a real answer: without recent pool trades the agent posts no score instead of a guess
+    const noScore = body.regime === 'unknown';
+    $('risk-regime').textContent = noScore ? 'No score' : str(body.regime, 20);
+    $('risk-score').textContent = noScore ? '' : `score ${Number.isInteger(body.score) ? body.score : '–'} / 100`;
+    $('risk-why').hidden = !noScore;
     const ageMin = (Date.now() / 1000 - t) / 60;
     $('risk-regime').parentElement.querySelector('.chip')?.remove();
     $('risk-regime').parentElement.append(chip(ageMin <= 90 ? 'fresh (under 90 min)' : 'stale: not used', ageMin <= 90 ? 'ok' : 'wait'));
